@@ -1,2 +1,221 @@
-# Ca-server
-Ca-server hosted within a single python-file
+# CA Manager
+
+A self-contained web interface for running your own certificate authority — root and intermediate CAs, server and client certificates, CSRs, revocation and CRLs — plus a separate section for **public certificates** from Let's Encrypt and other free ACME CAs.
+
+Everything lives in a single Python file. It uses only the Python standard library and calls the `openssl` command line tool in the background, so it runs anywhere Python and OpenSSL are available, including a Raspberry Pi.
+
+> **Status:** Tested against OpenSSL 3.0 and Python 3.13 with headless Chrome (desktop and mobile viewports) and a local RFC 8555 mock ACME server. It has **not** been verified against live Let's Encrypt, ZeroSSL, Google Trust Services, the Cloudflare API, or physical phones. Use `letsencrypt-staging` first.
+
+---
+
+## Features
+
+### Private CA
+
+- **Multiple trees** – manage several independent root CAs side by side, each with its own intermediates and leaf certificates
+- **Certificate types** – root CA, intermediate CA (with path length constraint), server and client certificates
+- **Keys** – elliptic curve (P-256, P-384, P-521) or RSA (2048, 3072); roots default to P-384
+- **Names** – Common Name plus Subject Alternative Names (DNS and IP), wildcards (`*.example.com`). The CN is always included in the SAN.
+- **Validity** – presets or a custom number of days per certificate type
+- **IPsec profile** – optional IKE/IPsec EKU. Certificates with the profile are flagged in the tree, and imported certificates are detected automatically.
+- **Email** – an email address set on a CA is inherited by its sub-CAs and leaf certificates
+- **Smart forms** – organisation, country and email are prefilled from the chosen CA. The issuing CA is preselected from the item you have selected in the tree.
+- **Revocation and CRL** – revoke with a reason, generate or renew the CRL with selectable validity, delete a CRL
+- **Delete and purge** – revoked and deleted certificates stay visible (struck through) until you purge them from the interface
+- **PKCS#12** – create or delete a `.p12` for any certificate after issuance, as modern (AES-256) or legacy (PBE-SHA1-3DES, for older Windows, Android and network gear)
+- **Import** – existing CAs, server and client certificates as PEM cert/key/chain or `.p12`. Imported certificates are **automatically linked into the right tree** when their issuer is known. Certificates without a known issuer go to an *Unlinked certificates* group.
+- **CSR** – create a CSR with a private key, import external CSRs, export them, and sign them with any CA so the result lands in the tree. Pending CSRs can be cleared.
+- **Downloads** – certificate, key, chain, full chain, CRL and `.p12` files for every item
+- **Audit log** – an append-only JSON-lines log of every issue, import, revocation, deletion and sign-in, viewable and downloadable in the UI
+- **Safety** – confirmation dialogs for destructive actions. Deleting or revoking a CA requires typing its name.
+
+### Public certificates (ACME)
+
+- **Providers** – Let's Encrypt, Let's Encrypt staging, ZeroSSL (EAB), Google Trust Services (EAB), or any custom ACME directory (e.g. step-ca, Pebble)
+- **Four validation methods:**
+
+  | Method | How it works | Auto-renew |
+  |---|---|---|
+  | DNS-01 manual | Shows the TXT records to create. The *Check DNS* button verifies them before you continue. | No – flagged as *Renewal due* |
+  | DNS-01 Cloudflare | Creates the TXT records through the Cloudflare API, waits until they are visible, then removes them | Yes |
+  | HTTP-01 webroot | Writes the challenge file into an existing web server's document root | Yes |
+  | HTTP-01 built-in | Starts a temporary responder on port 80 only while validation runs | Yes |
+
+- **Wildcards** via DNS-01
+- **Certificate profiles** – offered automatically when the CA advertises them (e.g. Let's Encrypt `classic`, `tlsserver`, `shortlived`)
+- **Automatic renewal** – follows the CA's ACME Renewal Information (ARI, RFC 9773) window and falls back to renewing when one third of the lifetime remains. Renewals send `replaces` so the CA can link old and new orders.
+- **Revoke, delete, `.p12`** and file downloads, the same as for private certificates
+- Interrupted orders are marked as failed on restart, so nothing hangs in a pending state
+
+### Interface
+
+- Single-page app with a tree overview, detail panel, context menus and a command palette (**Ctrl/⌘ K**). Shortcuts: **N** for new certificate, **/** for search.
+- Dark, light or system theme
+- English (default) or Swedish, switchable per user with the EN/SV button
+- **Mobile layout** – bottom navigation, full-screen detail sheets (the back button closes them), bottom-sheet menus, long-press for context menus, and tables shown as cards
+
+---
+
+## Requirements
+
+- Python **3.8+** (no third-party packages)
+- OpenSSL **1.1.1+** command line tool (`openssl` on `PATH`)
+- A modern browser
+
+Debian/Ubuntu/Raspberry Pi OS: `sudo apt install python3 openssl`
+
+---
+
+## Quick start
+
+```bash
+python3 ca_server.py
+```
+
+Open **http://127.0.0.1:8080**. Data is stored in `./ca-data`.
+
+Without a password the manager only accepts connections from the local machine. To reach it from other computers, set `ADMIN_PASSWORD` and `LISTEN_HOST = "0.0.0.0"` at the top of the file.
+
+Environment variables override two settings:
+
+```bash
+CA_DIR=/srv/ca PORT=9000 python3 ca_server.py
+```
+
+---
+
+## Configuration
+
+All settings are plain variables at the top of `ca_server.py`. They are validated on startup, and the program exits with a clear message if something is wrong.
+
+### General
+
+| Setting | Default | Description |
+|---|---|---|
+| `CA_DIR` | `"ca-data"` | Storage for certificates, keys, CRLs and the log (env `CA_DIR`) |
+| `LISTEN_HOST` | `"127.0.0.1"` | `"0.0.0.0"` to listen on all interfaces (requires `ADMIN_PASSWORD`) |
+| `LISTEN_PORT` | `8080` | Web port (env `PORT`) |
+| `ADMIN_USER` | `"admin"` | Username |
+| `ADMIN_PASSWORD` | `""` | Empty = no sign-in, localhost only |
+| `SESSION_HOURS` | `8` | Session lifetime |
+| `LANGUAGE` | `"en"` | Default UI language: `"en"` or `"sv"` |
+| `AUDIT_LOG` | `"audit.log"` | Audit log file. A relative path is placed in `CA_DIR`. |
+
+### Form defaults
+
+| Setting | Default | Description |
+|---|---|---|
+| `DEFAULT_ORG` | `""` | Organisation prefilled for new root CAs |
+| `DEFAULT_COUNTRY` | `"SE"` | Two-letter country code |
+| `DEFAULT_ROOT_ALG` | `"P-384"` | Root CA key: `P-256`, `P-384`, `P-521` |
+| `DEFAULT_ALG` | `"P-256"` | Other keys: `P-256`, `P-384`, `RSA-2048`, `RSA-3072` |
+| `DEFAULT_DAYS` | `root 3650, sub 1825, server 397, client 365` | Default validity in days |
+| `DEFAULT_CRL_DAYS` | `90` | Default CRL validity |
+
+### Public certificates (ACME)
+
+| Setting | Default | Description |
+|---|---|---|
+| `ACME_EMAIL` | `""` | Account contact address (recommended) |
+| `ACME_DEFAULT_PROVIDER` | `"letsencrypt"` | `letsencrypt`, `letsencrypt-staging`, `zerossl`, `google`, `custom` |
+| `ACME_CUSTOM_DIRECTORY` | `""` | Directory URL for `custom` |
+| `ACME_EAB` | empty | `kid` and `hmac_key` for ZeroSSL and Google Trust Services |
+| `ACME_AUTO_RENEW` | `True` | Background renewal |
+| `ACME_CHECK_HOURS` | `6` | How often the renewal check runs |
+| `ACME_WEBROOT` | `""` | Default webroot for HTTP-01, e.g. `/var/www/html` |
+| `ACME_HTTP_HOST` | `"0.0.0.0"` | Bind address for the built-in HTTP-01 responder |
+| `ACME_HTTP_PORT` | `80` | Port for the built-in responder (must be reachable from the internet) |
+| `CLOUDFLARE_API_TOKEN` | `""` | Token with *Zone → DNS → Edit* |
+| `ACME_DNS_RESOLVERS` | `["1.1.1.1", "8.8.8.8"]` | Resolvers used to check that TXT records are visible |
+| `ACME_DNS_TIMEOUT` | `300` | Max seconds to wait for Cloudflare TXT records |
+
+**EAB credentials:**
+- ZeroSSL: dashboard → Developer → EAB Credentials
+- Google Trust Services: `gcloud publicca external-account-keys create`
+
+---
+
+## Running as a service
+
+Example systemd unit (`/etc/systemd/system/ca-manager.service`):
+
+```ini
+[Unit]
+Description=CA Manager
+After=network-online.target
+
+[Service]
+User=ca
+WorkingDirectory=/opt/ca-manager
+ExecStart=/usr/bin/python3 /opt/ca-manager/ca_server.py
+Restart=on-failure
+# Only needed for the built-in HTTP-01 responder on port 80
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo useradd -r -d /opt/ca-manager ca
+sudo chown -R ca: /opt/ca-manager
+sudo chmod 700 /opt/ca-manager
+sudo systemctl enable --now ca-manager
+```
+
+To run it detached without systemd: `nohup python3 ca_server.py > ca.log 2>&1 &`
+
+---
+
+## Security notes
+
+- **Sign-in** – in-memory sessions with an `HttpOnly`, `SameSite=Strict` cookie. Passwords are compared in constant time, and each failed attempt is delayed by one second.
+- **CSRF** – every POST must carry an `X-Requested-With` header
+- **Headers** – strict Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`
+- **No password = localhost only** – the server refuses to start on a non-local address without `ADMIN_PASSWORD`, and checks the `Host` header
+- **No built-in HTTPS** – put it behind nginx, Caddy or similar with TLS if you reach it over a network
+- **Private keys are stored unencrypted** in `CA_DIR`. Restrict permissions (`chmod 700`), back the directory up, and consider keeping the root CA offline.
+- `ADMIN_PASSWORD` is stored in plain text in the script, so protect the file accordingly
+
+---
+
+## Data layout
+
+```
+ca-data/
+├── audit.log                 # append-only JSON lines
+├── <id>/                     # one folder per CA / certificate / CSR
+│   ├── meta.json
+│   ├── cert.pem
+│   ├── key.pem
+│   ├── chain.pem
+│   ├── crl.pem               # CAs only
+│   ├── bundle.p12            # if created
+│   └── req.csr               # CSRs
+├── _public/<id>/             # public (ACME) certificates
+└── _acme/<provider>/         # ACME account keys
+```
+
+Back up the whole directory. Copying it to another machine moves the entire CA.
+
+---
+
+## Limitations
+
+- **CRL distribution is manual** – no CRL Distribution Point or OCSP is embedded in certificates. Copy `crl.pem` to your RADIUS server, VPN gateway etc. and renew it before it expires.
+- Sessions are kept in memory and are lost on restart
+- The audit log cannot be cleared from the interface (by design). Rotate or delete the file manually.
+- **Let's Encrypt certificates are server-only** – the clientAuth EKU was removed in 2026. Use the private CA for client/EAP-TLS certificates.
+- Let's Encrypt validity is shrinking (45 days for `tlsserver`, `classic` moving to 64 and then 45 days), so automatic renewal is strongly recommended
+- DNS-01 manual certificates cannot renew automatically
+- Only Cloudflare is supported for automated DNS-01
+- Buypass is not included (its ACME service was discontinued in 2025)
+
+---
+
+## Project layout
+
+```
+ca_server.py   # the whole application: server, openssl wrapper, ACME client and embedded UI
+README.md
+```
