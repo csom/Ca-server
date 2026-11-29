@@ -38,7 +38,7 @@ Everything lives in a single Python file. It uses only the Python standard libra
   |---|---|---|
   | DNS-01 manual | Shows the TXT records to create. The *Check DNS* button verifies them before you continue. | No – flagged as *Renewal due* |
   | DNS-01 Cloudflare | Creates the TXT records through the Cloudflare API, waits until they are visible, then removes them | Yes |
-| DNS-01 Loopia | Creates the TXT records through the LoopiaAPI (XML-RPC), waits until Loopia's name servers serve them, then removes the records and any subdomain it created | Yes |
+  | DNS-01 Loopia | Creates the TXT records through the LoopiaAPI (XML-RPC), waits until Loopia's name servers serve them, then removes the records and any subdomain it created | Yes |
   | HTTP-01 webroot | Writes the challenge file into an existing web server's document root | Yes |
   | HTTP-01 built-in | Starts a temporary responder on port 80 only while validation runs | Yes |
 
@@ -46,6 +46,7 @@ Everything lives in a single Python file. It uses only the Python standard libra
 - **Certificate profiles** – offered automatically when the CA advertises them (e.g. Let's Encrypt `classic`, `tlsserver`, `shortlived`)
 - **Automatic renewal** – follows the CA's ACME Renewal Information (ARI, RFC 9773) window and falls back to renewing when one third of the lifetime remains. Renewals send `replaces` so the CA can link old and new orders.
 - **Revoke, delete, `.p12`** and file downloads, the same as for private certificates
+- **Server paths and symlink helpers** – each certificate shows its absolute file paths with copy buttons, plus ready-made `ln -s` commands, config lines and reload commands for nginx, Apache and FreeRADIUS
 - Interrupted orders are marked as failed on restart, so nothing hangs in a pending state
 
 ### Interface
@@ -129,6 +130,7 @@ All settings are plain variables at the top of `ca_server.py`. They are validate
 | `CLOUDFLARE_API_TOKEN` | `""` | Token with *Zone → DNS → Edit* |
 | `ACME_DNS_RESOLVERS` | `["1.1.1.1", "8.8.8.8"]` | Resolvers used to check that TXT records are visible |
 | `ACME_DNS_TIMEOUT` | `300` | Max seconds to wait for Cloudflare TXT records |
+| `PUBLIC_KEY_GROUP` | `""` | Group allowed to read public certificate keys (mode 640), e.g. `ssl-cert` |
 | `LOOPIA_API_USER` | `""` | LoopiaAPI user, e.g. `name@loopiaapi` |
 | `LOOPIA_API_PASSWORD` | `""` | LoopiaAPI password |
 | `LOOPIA_CUSTOMER_NUMBER` | `""` | Only for resellers acting on a customer's account |
@@ -140,6 +142,28 @@ All settings are plain variables at the top of `ca_server.py`. They are validate
 - Google Trust Services: `gcloud publicca external-account-keys create`
 
 **LoopiaAPI user:** create one in Loopia Customer Zone → Account settings → LoopiaAPI, and give it these methods: `getDomains`, `getZoneRecords`, `addZoneRecord`, `removeZoneRecord`, `addSubdomain`, `removeSubdomain`. `getDomains` is used to find the right zone. Without it, the zone is assumed to be the last two labels of the name (works for `example.se`, not for `example.co.uk`). Loopia publishes zone changes with a delay, so a Loopia order can take several minutes before the CA is asked to validate.
+
+---
+
+## Using public certificates in nginx, Apache or FreeRADIUS
+
+Each public certificate lives in a fixed folder, `CA_DIR/_public/<id>/`. Renewals replace the files atomically at the **same paths**, so a symbolic link always points to the current certificate. The detail view shows the exact paths and the commands for your certificate. In general:
+
+```bash
+D=/opt/ca-manager/ca-data/_public/radius-example-com
+sudo ln -sfn $D/chain.pem /etc/freeradius/3.0/certs/radius-example-com.fullchain.pem
+sudo ln -sfn $D/key.pem   /etc/freeradius/3.0/certs/radius-example-com.key.pem
+```
+
+| File | Use |
+|---|---|
+| `chain.pem` | Certificate + intermediates (fullchain): `ssl_certificate`, `SSLCertificateFile`, `certificate_file` |
+| `key.pem` | Private key (unencrypted): `ssl_certificate_key`, `SSLCertificateKeyFile`, `private_key_file` |
+| `cert.pem` | The certificate alone |
+
+- **Reload after renewal.** The service keeps the old certificate until it rereads the files: `systemctl reload nginx` / `reload apache2` / `restart freeradius`.
+- **Permissions.** Keys are mode 600 and owned by the user running the manager. nginx and Apache read them as root at startup, so that is fine. FreeRADIUS reads them as `freerad`, so set `PUBLIC_KEY_GROUP = "ssl-cert"` (Debian adds `freerad` to that group) and make sure the user running the manager is a member of the group too. The folders on the way to the files must be searchable (`x`) for the service user.
+- **FreeRADIUS says `Failed parsing configuration item "private_key_file"`.** FreeRADIUS checks that it can open the file while reading its configuration, as `freerad`. Test with `sudo -u freerad cat /etc/freeradius/3.0/certs/<id>.key.pem > /dev/null && echo OK`, and use `namei -l` on the real path to find a folder without `x` (a `CA_DIR` under `/root` or a `700` home folder is the usual cause). The FreeRADIUS tab in the detail view warns when it finds such a folder.
 
 ---
 

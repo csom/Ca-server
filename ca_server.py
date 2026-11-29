@@ -50,6 +50,8 @@ ACME_HTTP_PORT   = 80                  # must be reachable from the internet on 
 CLOUDFLARE_API_TOKEN = ""              # API token with Zone → DNS → Edit, for DNS-01 via Cloudflare
 ACME_DNS_RESOLVERS   = ["1.1.1.1", "8.8.8.8"]   # used to check that TXT records are visible before validation
 ACME_DNS_TIMEOUT     = 300             # max seconds to wait for Cloudflare TXT records to become visible
+PUBLIC_KEY_GROUP     = ""              # group allowed to read public certificate keys (chmod 640), e.g. "ssl-cert" so FreeRADIUS
+                                       # (user freerad) or another service can read them through a symbolic link
 LOOPIA_API_USER        = ""            # LoopiaAPI user, e.g. "name@loopiaapi", for DNS-01 via Loopia
 LOOPIA_API_PASSWORD    = ""            # Loopia Customer Zone → Account settings → LoopiaAPI
 LOOPIA_CUSTOMER_NUMBER = ""            # only for resellers working on a customer's account
@@ -85,6 +87,11 @@ def _check_settings():
     if not isinstance(ACME_CHECK_HOURS, (int, float)) or ACME_CHECK_HOURS <= 0: errs.append("ACME_CHECK_HOURS must be greater than 0")
     if not isinstance(ACME_DNS_RESOLVERS, (list, tuple)) or not ACME_DNS_RESOLVERS: errs.append("ACME_DNS_RESOLVERS must be a non-empty list")
     if not isinstance(ACME_EAB, dict): errs.append("ACME_EAB must be a dict")
+    if PUBLIC_KEY_GROUP:
+        try:
+            import grp; grp.getgrnam(PUBLIC_KEY_GROUP)
+        except ImportError: errs.append("PUBLIC_KEY_GROUP is only supported on Linux/Unix")
+        except KeyError: errs.append(f"PUBLIC_KEY_GROUP: the group {PUBLIC_KEY_GROUP!r} does not exist")
     if bool(LOOPIA_API_USER) != bool(LOOPIA_API_PASSWORD): errs.append("LOOPIA_API_USER and LOOPIA_API_PASSWORD must both be set (or both empty)")
     if not isinstance(LOOPIA_NAMESERVERS, (list, tuple)) or not LOOPIA_NAMESERVERS: errs.append("LOOPIA_NAMESERVERS must be a non-empty list")
     for k, v in (("ACME_DNS_TIMEOUT", ACME_DNS_TIMEOUT), ("LOOPIA_DNS_TIMEOUT", LOOPIA_DNS_TIMEOUT)):
@@ -1001,10 +1008,57 @@ def pub_items():
         m.pop("order", None) if m.get("state") not in ("awaiting_dns",) + BUSY else None
         m["files"] = [f for f in ("cert.pem", "chain.pem", "key.pem", "bundle.p12") if os.path.exists(os.path.join(PUB, pid, f))]
         m["busy"] = m.get("state") in BUSY
+        m["dir"] = os.path.join(PUB, pid)
         ra = renew_at(m) if m.get("notAfter") else None
         m["renewAt"] = ra.isoformat() if ra else ""
         out.append(m)
     return out
+
+
+def pub_perms(dr):
+    """Let PUBLIC_KEY_GROUP read the private key and .p12 (mode 640). Certificates are already world-readable."""
+    if not PUBLIC_KEY_GROUP: return
+    try:
+        import grp; gid = grp.getgrnam(PUBLIC_KEY_GROUP).gr_gid
+    except (ImportError, KeyError): return
+    for f in ("key.pem", "bundle.p12"):
+        p = os.path.join(dr, f)
+        if not os.path.exists(p): continue
+        try:
+            os.chown(p, -1, gid); os.chmod(p, 0o640)
+        except OSError as e:
+            sys.stderr.write(f"Could not give group {PUBLIC_KEY_GROUP} read access to {p}: {e} "
+                             f"(the user running the manager must be a member of the group)\n")
+
+
+def path_block():
+    """First folder on the way to the public certificates that other users can't pass through (no x bit), or ""."""
+    gid = None
+    if PUBLIC_KEY_GROUP:
+        try:
+            import grp; gid = grp.getgrnam(PUBLIC_KEY_GROUP).gr_gid
+        except (ImportError, KeyError): pass
+    parts, d = [], os.path.realpath(PUB)
+    while True:
+        parts.append(d)
+        nd = os.path.dirname(d)
+        if nd == d: break
+        d = nd
+    for d in reversed(parts):
+        try:
+            st = os.stat(d)
+        except OSError:
+            return d
+        if not (st.st_mode & 0o001 or (gid is not None and st.st_gid == gid and st.st_mode & 0o010)):
+            return d
+    return ""
+
+
+def run_user():
+    try:
+        import pwd; return pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError, AttributeError):
+        return ""
 
 
 def pub_audit(action, m, **kw):
@@ -1095,7 +1149,7 @@ def _cleanup(m):
 def _fail(pid, e):
     m = pmeta(pid)
     _cleanup(m)
-    for f in ("key.new.pem", "chain.new.pem"):
+    for f in ("key.new.pem", "chain.new.pem", "cert.new.pem"):
         try: os.remove(os.path.join(PUB, pid, f))
         except OSError: pass
     m.update(state="failed", lastError=str(e), failedAt=now())
@@ -1238,8 +1292,10 @@ def _validate_issue(pid, ac):
     with open(cnew, "w") as f: f.write("".join(certs))
     os.replace(knew, os.path.join(dr, "key.pem"))
     os.replace(cnew, os.path.join(dr, "chain.pem"))
-    with open(os.path.join(dr, "cert.pem"), "w") as f: f.write(certs[0])
+    with open(os.path.join(dr, "cert.new.pem"), "w") as f: f.write(certs[0])
+    os.replace(os.path.join(dr, "cert.new.pem"), os.path.join(dr, "cert.pem"))   # same path every time, so symlinks keep working
     if os.path.exists(os.path.join(dr, "bundle.p12")): os.remove(os.path.join(dr, "bundle.p12"))
+    pub_perms(dr)
     info = cert_info(os.path.join(dr, "cert.pem"))
     m = pmeta(pid)
     renewed = bool(m.get("notAfter"))
@@ -1343,6 +1399,7 @@ def pub_act(a, pid, d):
         if not os.path.exists(os.path.join(dr, "key.pem")) or not os.path.exists(os.path.join(dr, "cert.pem")): raise ValueError("Det finns inget certifikat ännu")
         existed = os.path.exists(os.path.join(dr, "bundle.p12"))
         mk_p12(dr, None, d.get("p12pw") or "", d.get("p12legacy"))
+        pub_perms(dr)
         pub_audit("p12", m, format="legacy" if d.get("p12legacy") else "modern", replaced=existed); return {}
     if a == "delp12":
         p = os.path.join(dr, "bundle.p12")
@@ -1462,6 +1519,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if p == "/api/public":
                 return self.out(200, {"items": pub_items(), "default": ACME_DEFAULT_PROVIDER, "cloudflare": bool(CLOUDFLARE_API_TOKEN),
                     "loopia": bool(LOOPIA_API_USER and LOOPIA_API_PASSWORD), "loopiaWait": LOOPIA_DNS_TIMEOUT,
+                    "runUser": run_user(), "keyGroup": PUBLIC_KEY_GROUP, "pathBlock": path_block(),
                     "webroot": ACME_WEBROOT, "httpPort": ACME_HTTP_PORT, "email": ACME_EMAIL, "autoRenew": ACME_AUTO_RENEW,
                     "providers": [{"id": k, "name": v["name"], "test": bool(v.get("test")), "eab": bool(v.get("eab")), "available": bool(v["url"]),
                                    "eabOk": all((ACME_EAB.get(k) or {}).get(x) for x in ("kid", "hmac_key"))} for k, v in ACME_PROVIDERS.items()]})
@@ -1844,6 +1902,9 @@ details.opt[open]{padding-bottom:14px}
 .stepbox h3{margin:0 0 4px;font-size:14.5px}
 .stepbox p{margin:0 0 12px;font-size:13.5px;color:var(--ink-2)}
 .stepbox p:last-child{margin-bottom:0}
+.paths{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-s);padding:8px 8px 8px 12px}
+.paths .tl{font-size:12.5px;color:var(--muted);white-space:nowrap}.paths .tv{font:12.5px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.lnk{margin-top:10px}.lnk .segc{margin-bottom:10px}.lnk h4{margin:12px 0 6px;font-size:12.5px;font-weight:600;color:var(--muted)}.lnk pre.ossl{max-height:none;padding-right:46px}.lnk .note{font-size:12.5px;color:var(--muted);margin:10px 0 0;line-height:1.5}.lnk .note.warn{color:var(--warn,#b45309);font-weight:500}
 .txtrec{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:6px 10px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-s);padding:10px 12px;margin-bottom:10px}
 .txtrec .tl{font-size:12.5px;color:var(--muted)}
 .txtrec .tv{word-break:break-all;font-size:13px}
@@ -2347,7 +2408,7 @@ const TR={
 "Domännamn":"Domain names","t.ex. radius.example.se. Tryck Enter":"e.g. radius.example.com. Press Enter","Första namnet blir certifikatets namn. Wildcard, t.ex. *.example.se, kräver DNS-verifiering.":"The first name becomes the certificate name. A wildcard, e.g. *.example.com, requires DNS validation.",
 "Verifiering av domänerna":"Domain validation","Verifiering":"Validation","Webroot":"Webroot","Mappen som webbservern delar ut som http://domän/ på port 80. Hanteraren behöver skrivrätt i .well-known/acme-challenge.":"The folder the web server serves as http://domain/ on port 80. The manager needs write access to .well-known/acme-challenge.",
 "Standard":"Default","Förnya automatiskt":"Renew automatically","Jag godkänner utfärdarens villkor":"I accept the CA's terms","Läs villkoren":"Read the terms","Beställ certifikat":"Order certificate","Beställer…":"Ordering…",
-"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","DNS via Loopia":"DNS via Loopia","Automatiskt via Loopias API. Fungerar för wildcard.":"Automatic via the Loopia API. Works for wildcards.","Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":"Set LOOPIA_API_USER and LOOPIA_API_PASSWORD at the top of the file","LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen":"LOOPIA_API_USER and LOOPIA_API_PASSWORD are missing at the top of the file","Loopia: oväntat svar från API:t":"Loopia: unexpected response from the API","Loopia: för många anrop, försök igen om en stund":"Loopia: too many requests, try again in a while","Loopia: ogiltiga uppgifter":"Loopia: invalid data","Loopia: okänt fel":"Loopia: unknown error","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
+"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","DNS via Loopia":"DNS via Loopia","Sökvägar på servern":"Paths on the server","Mapp":"Folder","Nyckel":"Key","Certifikat":"Certificate","Symbolisk länk":"Symbolic link","Tjänst":"Service","Skapa länkarna":"Create the links","I server-blocket":"In the server block","I VirtualHost-blocket":"In the VirtualHost block","I mods-available/eap, under tls-config tls-common":"In mods-available/eap, under tls-config tls-common","Efter varje förnyelse":"After each renewal","Kopiera kommandona":"Copy the commands","Kopiera konfigurationen":"Copy the configuration","Kopiera kommandot":"Copy the command","Kontrollera att freerad kan läsa nyckeln":"Check that freerad can read the key","Kopiera sökvägen":"Copy the path","Sökvägen kopierades.":"Path copied.","Filerna skrivs om på samma sökväg vid varje förnyelse, så länkarna pekar alltid på det aktuella certifikatet. Tjänsten behöver läsas om efter förnyelsen för att börja använda det.":"The files are rewritten at the same path on every renewal, so the links always point to the current certificate. The service needs to be reloaded after renewal to start using it.","Automatiskt via Loopias API. Fungerar för wildcard.":"Automatic via the Loopia API. Works for wildcards.","Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":"Set LOOPIA_API_USER and LOOPIA_API_PASSWORD at the top of the file","LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen":"LOOPIA_API_USER and LOOPIA_API_PASSWORD are missing at the top of the file","Loopia: oväntat svar från API:t":"Loopia: unexpected response from the API","Loopia: för många anrop, försök igen om en stund":"Loopia: too many requests, try again in a while","Loopia: ogiltiga uppgifter":"Loopia: invalid data","Loopia: okänt fel":"Loopia: unknown error","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
 "Du lägger in en TXT-post själv. Fungerar för wildcard.":"You add a TXT record yourself. Works for wildcards.","Automatiskt via Cloudflares API. Fungerar för wildcard.":"Automatic via the Cloudflare API. Works for wildcards.","Filer läggs i en mapp som din webbserver delar ut på port 80.":"Files are placed in a folder your web server serves on port 80.","Hanteraren svarar själv på port 80 under verifieringen.":"The manager answers on port 80 itself during validation.",
 "Väntar på DNS":"Awaiting DNS","Beställer":"Ordering","Verifierar":"Validating","Utfärdar":"Issuing","Misslyckades":"Failed","Avbruten":"Cancelled","Förnyelse misslyckades":"Renewal failed","Behöver förnyas":"Needs renewal","Pågår":"In progress","Fel eller återkallade":"Failed or revoked",
 "Väntar på dig, behöver förnyas eller har fel":"Waiting for you, needs renewal or has errors","Förnyas automatiskt":"Renews automatically","Auto":"Auto","Test":"Test","Publikt certifikat":"Public certificate","Publikt":"Public",
@@ -2397,6 +2458,8 @@ const TRP=[
  [/^Webroot-mappen (.+) finns inte$/,"The webroot folder $1 does not exist"],[/^Kunde inte nå (.+?): (.+)$/,"Could not reach $1: $2"],[/^ACME-katalogen svarade med fel (\d+)$/,"The ACME directory responded with error $1"],
  [/^Utfärdaren erbjuder inte (\S+) för (.+)$/,"The CA does not offer $1 for $2"],[/^Kunde inte lyssna på port (\d+): (.+?)\. Starta med behörighet för låga portar eller välj webroot$/,"Could not listen on port $1: $2. Start with permission for low ports or choose webroot"],
  [/^TXT-posterna skapas hos Loopia och kontrolleras på Loopias namnservrar innan utfärdaren verifierar\. Loopia publicerar ändringar med fördröjning, så det kan ta upp till (\d+) minuter\.$/,"The TXT records are created at Loopia and checked on Loopia's name servers before the CA validates. Loopia publishes changes with a delay, so this can take up to $1 minutes."],[/^Loopia: fel användare\/lösenord eller saknad behörighet för (.+)$/,"Loopia: wrong user/password or missing permission for $1"],[/^Domänen för (.+) finns inte i Loopia-kontot$/,"The domain for $1 is not in the Loopia account"],[/^Loopia: HTTP (\d+)$/,"Loopia: HTTP $1"],
+ [/^Nyckeln kan läsas av gruppen (.+)\. Användaren freerad måste vara medlem i den gruppen\.$/,"The key can be read by the group $1. The freerad user must be a member of that group."],[/^Nyckeln kan bara läsas av användaren (.+?)\. FreeRADIUS läser filerna som användaren freerad\. Sätt PUBLIC_KEY_GROUP överst i filen, till exempel till ssl-cert, så att freerad får läsrätt\.$/,"Only the user $1 can read the key. FreeRADIUS reads the files as the user freerad. Set PUBLIC_KEY_GROUP at the top of the file, for example to ssl-cert, so freerad gets read access."],
+ [/^Mappen (.+?) går inte att passera för andra användare, så freerad kommer inte åt filerna via länken\. Ge mappen sökbehörighet \(sudo chmod o\+x (.+?)\) eller flytta CA_DIR, till exempel till (.+)\.$/,"The folder $1 can't be passed through by other users, so freerad can't reach the files through the link. Make the folder searchable (sudo chmod o+x $2) or move CA_DIR, for example to $3."],
  [/^Kunde inte skriva till (.+?): (.+)$/,"Could not write to $1: $2"],[/^Hittade ingen Cloudflare-zon för (.+)\. Kontrollera att token har åtkomst till zonen$/,"No Cloudflare zone was found for $1. Check that the token has access to the zone"],
  [/^TXT-posterna syntes inte i DNS inom (\d+) sekunder$/,"The TXT records did not appear in DNS within $1 seconds"],[/^Utfärdaren svarade inte i tid \((verifiering|utfärdande)\)$/,r=>"The CA did not respond in time ("+(r[1]==="verifiering"?"validation":"issuance")+")"],
  [/^Verifieringen av (.+?) misslyckades: (.+)$/,"Validation of $1 failed: $2"],[/^Beställningen blev (\S+): (.*)$/,"The order became $1: $2"],
@@ -2667,8 +2730,25 @@ function pfacts(m){const R=[],add=(k,v)=>R.push(`<dt>${k}</dt><dd>${v}</dd>`),li
  let h=`<dl class="facts">${R.join("")}</dl><h3 class="sec">Domäner</h3><div class="sans">${m.domains.map(d=>`<span class="san"><em>${d.startsWith("*.")?"wildcard":"DNS"}</em>${esc(d)}</span>`).join("")}</div>`;
  const PF={"cert.pem":"Certifikat (PEM)","chain.pem":"Certifikat med mellanliggande certifikat (fullchain)","key.pem":"Privat nyckel, okrypterad","bundle.p12":"PKCS#12 med nyckel och kedja"};
  if(m.files.length)h+=`<h3 class="sec">Filer</h3><div class="files">${m.files.map(f=>`<a class="fileln" href="/pubfiles/${m.id}/${f}" download>${ic(f==="bundle.p12"?"pkg":"file")}<span><b>${f}</b><span>${PF[f]}</span></span>${ic("download")}</a>`).join("")}</div>`;
+ if(m.files.includes("key.pem")&&m.dir)h+=plinks(m);
  if((m.history||[]).length>1)h+=`<h3 class="sec">Historik</h3><div class="hist">${m.history.slice().reverse().map(x=>`<div>${fmt(x.t)} · giltigt till ${fmt(x.notAfter)} · <span class="mono">${esc(String(x.serial).slice(0,16))}…</span></div>`).join("")}</div>`;
  return h}
+let plink=lsGet("ca-plink")||"nginx";
+function plinks(m){const D=m.dir.replace(/\/+$/,""),n=m.id,cp=(t,lbl)=>`<div class="txtw"><button class="btn icon sm ghost" type="button" data-copy="${esc(t)}" data-msg="Kopierat." aria-label="${lbl}" title="Kopiera">${ic("copy")}</button><pre class="ossl">${esc(t)}</pre></div>`;
+ const row=(l,p)=>`<span class="tl">${l}</span><span class="tv">${esc(p)}</span><button class="btn icon sm ghost" type="button" data-copy="${esc(p)}" data-msg="Sökvägen kopierades." aria-label="Kopiera sökvägen" title="Kopiera">${ic("copy")}</button>`;
+ let h=`<h3 class="sec">Sökvägar på servern</h3><div class="paths">${row("Mapp",D+"/")}${row("Fullchain",D+"/chain.pem")}${row("Nyckel",D+"/key.pem")}${row("Certifikat",D+"/cert.pem")}${m.files.includes("bundle.p12")?row("PKCS#12",D+"/bundle.p12"):""}</div>`;
+ const T={nginx:["/etc/nginx/ssl","I server-blocket",d=>`ssl_certificate     ${d}/${n}.fullchain.pem;\nssl_certificate_key ${d}/${n}.key.pem;`,"sudo systemctl reload nginx"],
+  apache:["/etc/apache2/ssl","I VirtualHost-blocket",d=>`SSLCertificateFile    ${d}/${n}.fullchain.pem\nSSLCertificateKeyFile ${d}/${n}.key.pem`,"sudo systemctl reload apache2"],
+  freeradius:["/etc/freeradius/3.0/certs","I mods-available/eap, under tls-config tls-common",d=>`certificate_file = ${d}/${n}.fullchain.pem\nprivate_key_file = ${d}/${n}.key.pem\n#private_key_password = whatever`,"sudo systemctl restart freeradius"]};
+ const L={nginx:"nginx",apache:"Apache",freeradius:"FreeRADIUS"};
+ h+=`<div class="lnk"><h3 class="sec">Symbolisk länk</h3><div class="segc" role="group" aria-label="Tjänst">${Object.keys(T).map(k=>`<button type="button" data-plink="${k}" aria-pressed="${k===plink}">${L[k]}</button>`).join("")}</div>`;
+ for(const k in T){const [d,where,conf,rel]=T[k];
+  h+=`<div data-plinkp="${k}"${k===plink?"":" hidden"}><h4>Skapa länkarna</h4>${cp(`sudo mkdir -p ${d}\nsudo ln -sfn ${D}/chain.pem ${d}/${n}.fullchain.pem\nsudo ln -sfn ${D}/key.pem ${d}/${n}.key.pem`,"Kopiera kommandona")}<h4>${where}</h4>${cp(conf(d),"Kopiera konfigurationen")}<h4>Efter varje förnyelse</h4>${cp(rel,"Kopiera kommandot")}`;
+  if(k==="freeradius"){h+=`<h4>Kontrollera att freerad kan läsa nyckeln</h4>${cp(`sudo -u freerad cat ${d}/${n}.key.pem > /dev/null && echo OK\nnamei -l ${D}/key.pem`,"Kopiera kommandona")}`;
+   if(PUBD.pathBlock)h+=`<p class="note warn">Mappen ${PUBD.pathBlock} går inte att passera för andra användare, så freerad kommer inte åt filerna via länken. Ge mappen sökbehörighet (sudo chmod o+x ${PUBD.pathBlock}) eller flytta CA_DIR, till exempel till /opt/ca-manager/ca-data.</p>`}
+  if(k==="freeradius")h+=`<p class="note">${PUBD.keyGroup?"Nyckeln kan läsas av gruppen "+PUBD.keyGroup+". Användaren freerad måste vara medlem i den gruppen.":"Nyckeln kan bara läsas av användaren "+(PUBD.runUser||"som kör hanteraren")+". FreeRADIUS läser filerna som användaren freerad. Sätt PUBLIC_KEY_GROUP överst i filen, till exempel till ssl-cert, så att freerad får läsrätt."}</p>`;
+  h+=`</div>`}
+ return h+`<p class="note">Filerna skrivs om på samma sökväg vid varje förnyelse, så länkarna pekar alltid på det aktuella certifikatet. Tjänsten behöver läsas om efter förnyelsen för att börja använda det.</p></div>`}
 function pstatusBox(m){
  if(m.state==="awaiting_dns"){const recs=((m.order||{}).auths||[]).filter(a=>a.type==="dns-01"&&a.status==="pending");
   return `<div class="stepbox"><h3>Lägg in TXT-posterna</h3><p>${recs.length===1?"Skapa den här TXT-posten hos din DNS-leverantör och tryck sedan Fortsätt verifieringen.":"Skapa de här TXT-posterna hos din DNS-leverantör och tryck sedan Fortsätt verifieringen. Har två poster samma namn ska båda finnas samtidigt."}</p>
@@ -2969,7 +3049,9 @@ $("#publist").addEventListener("touchstart",e=>{const r=e.target.closest(".row")
  lpXY=[e.touches[0].clientX,e.touches[0].clientY];lpT=setTimeout(()=>{if(document.querySelector(".menu"))return;lpFired=true;try{navigator.vibrate&&navigator.vibrate(12)}catch(x){}pmark(r.dataset.pid);Menu.show(pctxItems(pitem(r.dataset.pid)),{x:lpXY[0],y:lpXY[1]})},520)},{passive:true});
 $("#publist").addEventListener("touchmove",e=>{if(lpXY&&Math.hypot(e.touches[0].clientX-lpXY[0],e.touches[0].clientY-lpXY[1])>10)clearTimeout(lpT)},{passive:true});
 $("#publist").addEventListener("touchend",e=>{clearTimeout(lpT);if(lpFired){e.preventDefault()}});
-$("#pdetail").addEventListener("click",e=>{const t=e.target.closest("[data-pdt]");if(t){pdtab=t.dataset.pdt;pdetail();const nb=$(`#pdetail [data-pdt="${pdtab}"]`);if(nb)nb.focus()}});
+$("#pdetail").addEventListener("click",e=>{const pl=e.target.closest("[data-plink]");if(pl){plink=pl.dataset.plink;try{localStorage.setItem("ca-plink",plink)}catch(x){}
+  $$("#pdetail [data-plink]").forEach(b=>b.setAttribute("aria-pressed",b===pl));$$("#pdetail [data-plinkp]").forEach(x=>x.hidden=x.dataset.plinkp!==plink);return}
+ const t=e.target.closest("[data-pdt]");if(t){pdtab=t.dataset.pdt;pdetail();const nb=$(`#pdetail [data-pdt="${pdtab}"]`);if(nb)nb.focus()}});
 $("#pmeth").innerHTML=["dns-manual","dns-cloudflare","dns-loopia","http-webroot","http-builtin"].map(k=>`<button type="button" class="kc k-pub" data-m="${k}" aria-pressed="false"><b>${ML[k]}</b><span class="d">${MDESC[k]}</span></button>`).join("");
 $("#pmeth").onclick=e=>{const b=e.target.closest(".kc");if(b&&!b.disabled)setPMeth(b.dataset.m)};
 $("#pdomin").onkeydown=e=>{if(e.key==="Enter"||e.key===","||e.key===" "){e.preventDefault();paddDom()}else if(e.key==="Backspace"&&!$("#pdomin").value&&pdoms.length){pdoms.pop();ptags();pmethUpd()}};
@@ -3042,6 +3124,7 @@ if __name__ == "__main__":
         sys.exit("Set ADMIN_PASSWORD at the top of the file before the manager listens on anything other than 127.0.0.1.")
     migrate()
     pub_recover()
+    for _pid in os.listdir(PUB): pub_perms(os.path.join(PUB, _pid))
     threading.Thread(target=renew_loop, daemon=True).start()
     shown = f"[{LISTEN_HOST}]" if ":" in LISTEN_HOST else LISTEN_HOST
     print(f"CA manager running on http://{shown}:{LISTEN_PORT}  (data in {BASE}, Ctrl+C to quit)")
