@@ -4,7 +4,7 @@ A self-contained web interface for running your own certificate authority — ro
 
 Everything lives in a single Python file. It uses only the Python standard library and calls the `openssl` command line tool in the background, so it runs anywhere Python and OpenSSL are available, including a Raspberry Pi.
 
-> **Status:** Tested against OpenSSL 3.0 and Python 3.13 with headless Chrome (desktop and mobile viewports) and a local RFC 8555 mock ACME server. It has **not** been verified against live Let's Encrypt, ZeroSSL, Google Trust Services, the Cloudflare API, or physical phones. Use `letsencrypt-staging` first.
+> **Status:** Tested against OpenSSL 3.0 and Python 3.13 with headless Chrome (desktop and mobile viewports) and a local RFC 8555 mock ACME server. It has **not** been verified against live Let's Encrypt, ZeroSSL, Google Trust Services, the Cloudflare or Loopia APIs, or physical phones. Use `letsencrypt-staging` first.
 
 ---
 
@@ -32,12 +32,13 @@ Everything lives in a single Python file. It uses only the Python standard libra
 ### Public certificates (ACME)
 
 - **Providers** – Let's Encrypt, Let's Encrypt staging, ZeroSSL (EAB), Google Trust Services (EAB), or any custom ACME directory (e.g. step-ca, Pebble)
-- **Four validation methods:**
+- **Five validation methods:**
 
   | Method | How it works | Auto-renew |
   |---|---|---|
   | DNS-01 manual | Shows the TXT records to create. The *Check DNS* button verifies them before you continue. | No – flagged as *Renewal due* |
   | DNS-01 Cloudflare | Creates the TXT records through the Cloudflare API, waits until they are visible, then removes them | Yes |
+| DNS-01 Loopia | Creates the TXT records through the LoopiaAPI (XML-RPC), waits until Loopia's name servers serve them, then removes the records and any subdomain it created | Yes |
   | HTTP-01 webroot | Writes the challenge file into an existing web server's document root | Yes |
   | HTTP-01 built-in | Starts a temporary responder on port 80 only while validation runs | Yes |
 
@@ -128,10 +129,17 @@ All settings are plain variables at the top of `ca_server.py`. They are validate
 | `CLOUDFLARE_API_TOKEN` | `""` | Token with *Zone → DNS → Edit* |
 | `ACME_DNS_RESOLVERS` | `["1.1.1.1", "8.8.8.8"]` | Resolvers used to check that TXT records are visible |
 | `ACME_DNS_TIMEOUT` | `300` | Max seconds to wait for Cloudflare TXT records |
+| `LOOPIA_API_USER` | `""` | LoopiaAPI user, e.g. `name@loopiaapi` |
+| `LOOPIA_API_PASSWORD` | `""` | LoopiaAPI password |
+| `LOOPIA_CUSTOMER_NUMBER` | `""` | Only for resellers acting on a customer's account |
+| `LOOPIA_NAMESERVERS` | `["ns1.loopia.se", "ns2.loopia.se"]` | Queried directly, so a cached "not found" from a public resolver can't delay validation |
+| `LOOPIA_DNS_TIMEOUT` | `1800` | Max seconds to wait for Loopia to publish the TXT records |
 
 **EAB credentials:**
 - ZeroSSL: dashboard → Developer → EAB Credentials
 - Google Trust Services: `gcloud publicca external-account-keys create`
+
+**LoopiaAPI user:** create one in Loopia Customer Zone → Account settings → LoopiaAPI, and give it these methods: `getDomains`, `getZoneRecords`, `addZoneRecord`, `removeZoneRecord`, `addSubdomain`, `removeSubdomain`. `getDomains` is used to find the right zone. Without it, the zone is assumed to be the last two labels of the name (works for `example.se`, not for `example.co.uk`). Loopia publishes zone changes with a delay, so a Loopia order can take several minutes before the CA is asked to validate.
 
 ---
 
@@ -208,7 +216,7 @@ Back up the whole directory. Copying it to another machine moves the entire CA.
 - **Let's Encrypt certificates are server-only** – the clientAuth EKU was removed in 2026. Use the private CA for client/EAP-TLS certificates.
 - Let's Encrypt validity is shrinking (45 days for `tlsserver`, `classic` moving to 64 and then 45 days), so automatic renewal is strongly recommended
 - DNS-01 manual certificates cannot renew automatically
-- Only Cloudflare is supported for automated DNS-01
+- Automated DNS-01 is supported for Cloudflare and Loopia only
 - Buypass is not included (its ACME service was discontinued in 2025)
 
 ---
