@@ -50,10 +50,15 @@ ACME_HTTP_PORT   = 80                  # must be reachable from the internet on 
 CLOUDFLARE_API_TOKEN = ""              # API token with Zone → DNS → Edit, for DNS-01 via Cloudflare
 ACME_DNS_RESOLVERS   = ["1.1.1.1", "8.8.8.8"]   # used to check that TXT records are visible before validation
 ACME_DNS_TIMEOUT     = 300             # max seconds to wait for Cloudflare TXT records to become visible
+LOOPIA_API_USER        = ""            # LoopiaAPI user, e.g. "name@loopiaapi", for DNS-01 via Loopia
+LOOPIA_API_PASSWORD    = ""            # Loopia Customer Zone → Account settings → LoopiaAPI
+LOOPIA_CUSTOMER_NUMBER = ""            # only for resellers working on a customer's account
+LOOPIA_NAMESERVERS     = ["ns1.loopia.se", "ns2.loopia.se"]   # asked directly, so a cached "not found" can't delay validation
+LOOPIA_DNS_TIMEOUT     = 1800          # Loopia publishes zone changes with a delay; max seconds to wait
 
 # ══════════════════════════════════ END OF SETTINGS ══════════════════════════════════
 
-import base64, hashlib, hmac, http.cookies, http.server, ipaddress, json, os, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import base64, hashlib, hmac, http.cookies, http.server, ipaddress, json, os, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, xmlrpc.client
 from datetime import datetime, timedelta, timezone
 
 # The environment variables CA_DIR and PORT override the settings above (handy with systemd or Docker).
@@ -80,6 +85,10 @@ def _check_settings():
     if not isinstance(ACME_CHECK_HOURS, (int, float)) or ACME_CHECK_HOURS <= 0: errs.append("ACME_CHECK_HOURS must be greater than 0")
     if not isinstance(ACME_DNS_RESOLVERS, (list, tuple)) or not ACME_DNS_RESOLVERS: errs.append("ACME_DNS_RESOLVERS must be a non-empty list")
     if not isinstance(ACME_EAB, dict): errs.append("ACME_EAB must be a dict")
+    if bool(LOOPIA_API_USER) != bool(LOOPIA_API_PASSWORD): errs.append("LOOPIA_API_USER and LOOPIA_API_PASSWORD must both be set (or both empty)")
+    if not isinstance(LOOPIA_NAMESERVERS, (list, tuple)) or not LOOPIA_NAMESERVERS: errs.append("LOOPIA_NAMESERVERS must be a non-empty list")
+    for k, v in (("ACME_DNS_TIMEOUT", ACME_DNS_TIMEOUT), ("LOOPIA_DNS_TIMEOUT", LOOPIA_DNS_TIMEOUT)):
+        if not isinstance(v, (int, float)) or v < 30: errs.append(f"{k} must be at least 30 seconds")
     if errs: sys.exit("Errors in the settings at the top of the file:\n  - " + "\n  - ".join(errs))
 _check_settings()
 
@@ -604,9 +613,10 @@ ACME_PROVIDERS = {
     "google":              {"name": "Google Trust Services", "url": "https://dv.acme-v02.api.pki.goog/directory", "eab": True},
     "custom":              {"name": "Egen ACME-server", "url": ACME_CUSTOM_DIRECTORY},
 }
-ACME_METHODS = ("dns-manual", "dns-cloudflare", "http-webroot", "http-builtin")
+ACME_METHODS = ("dns-manual", "dns-cloudflare", "dns-loopia", "http-webroot", "http-builtin")
 ACME_REASONS = {"unspecified": 0, "keyCompromise": 1, "superseded": 4, "cessationOfOperation": 5}
 CF_API = os.environ.get("CA_CF_API", "https://api.cloudflare.com/client/v4")   # overridable for testing
+LOOPIA_API = os.environ.get("CA_LOOPIA_API", "https://api.loopia.se/RPCSERV")   # overridable for testing
 PUB = os.path.join(BASE, "_public")
 ACC = os.path.join(BASE, "_acme")
 os.makedirs(PUB, exist_ok=True)
@@ -843,6 +853,80 @@ def cf_zone(name):
     raise AcmeError(f"Hittade ingen Cloudflare-zon för {name}. Kontrollera att token har åtkomst till zonen")
 
 
+def loopia(method, *args):
+    """Call the Loopia XML-RPC API. Credentials and the optional customer number are added first."""
+    if not (LOOPIA_API_USER and LOOPIA_API_PASSWORD): raise AcmeError("LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen")
+    auth = (LOOPIA_API_USER, LOOPIA_API_PASSWORD) + ((LOOPIA_CUSTOMER_NUMBER,) if LOOPIA_CUSTOMER_NUMBER else ())
+    body = xmlrpc.client.dumps(auth + args, method, allow_none=False).encode("utf-8")
+    st, _h, b = _http("POST", LOOPIA_API, body, {"Content-Type": "text/xml; charset=utf-8"})
+    if st >= 400: raise AcmeError(f"Loopia: HTTP {st}")
+    try:
+        r = xmlrpc.client.loads(b)[0][0]
+    except xmlrpc.client.Fault as e:
+        raise AcmeError(f"Loopia: {e.faultString}")
+    except Exception:
+        raise AcmeError("Loopia: oväntat svar från API:t")
+    if isinstance(r, list) and len(r) == 1 and isinstance(r[0], str): r = r[0]   # errors may come wrapped in a list
+    if isinstance(r, str) and r != "OK":
+        hint = {"AUTH_ERROR": "fel användare/lösenord eller saknad behörighet för " + method,
+                "RATE_LIMITED": "för många anrop, försök igen om en stund",
+                "BAD_INDATA": "ogiltiga uppgifter", "UNKNOWN_ERROR": "okänt fel"}.get(r, r)
+        raise AcmeError(f"Loopia: {hint}")
+    return r
+
+
+def loopia_split(fqdn):
+    """Split _acme-challenge.www.example.com into (zone, subdomain) using the account's domains."""
+    name = fqdn.rstrip(".").lower()
+    try:
+        doms = [str(x.get("domain", "")).lower() for x in loopia("getDomains") if isinstance(x, dict)]
+    except AcmeError as e:
+        if "behörighet" not in str(e): raise   # getDomains not permitted: guess the zone below
+        doms = []
+    zone = max((d for d in doms if d and name.endswith("." + d)), key=len, default="")
+    if not zone:
+        if doms:
+            short = name[len("_acme-challenge."):] if name.startswith("_acme-challenge.") else name
+            raise AcmeError(f"Domänen för {short} finns inte i Loopia-kontot")
+        zone = ".".join(name.split(".")[-2:])
+    return zone, name[:-len(zone) - 1]
+
+
+def _rdata(r):
+    return str(r.get("rdata", "")).strip().strip('"')
+
+
+def loopia_add(fqdn, value, ours=()):
+    """Create the TXT record. `ours` are this order's own values (apex + wildcard share one name)."""
+    zone, sub = loopia_split(fqdn)
+    rec = {"type": "TXT", "ttl": 300, "priority": 0, "rdata": value, "record_id": 0}
+    before = [r for r in loopia_records(zone, sub) if _rdata(r) not in ours]
+    try:
+        loopia("addZoneRecord", zone, sub, rec)
+    except AcmeError as e:
+        if "behörighet" in str(e): raise
+        loopia("addSubdomain", zone, sub)            # some accounts need the subdomain created first
+        loopia("addZoneRecord", zone, sub, rec)
+    rid = next((r.get("record_id") for r in loopia_records(zone, sub) if r.get("type") == "TXT" and _rdata(r) == value), None)
+    return {"loopia_zone": zone, "loopia_sub": sub, "loopia_id": rid, "loopia_newsub": not before}
+
+
+def loopia_records(zone, sub):
+    try:
+        r = loopia("getZoneRecords", zone, sub)
+    except AcmeError:
+        return []
+    return [x for x in r if isinstance(x, dict)] if isinstance(r, list) else []
+
+
+def loopia_del(a):
+    zone, sub, rid = a["loopia_zone"], a["loopia_sub"], a.get("loopia_id")
+    if rid is None:
+        rid = next((r.get("record_id") for r in loopia_records(zone, sub) if _rdata(r) == a.get("txt_value")), None)
+    if rid is not None: loopia("removeZoneRecord", zone, sub, rid)
+    if a.get("loopia_newsub") and not loopia_records(zone, sub): loopia("removeSubdomain", zone, sub)
+
+
 def dns_txt(name, server):
     """Ask one resolver for TXT records over UDP. Returns a list of strings."""
     host, port = (server.rsplit(":", 1) if server.count(":") == 1 else (server, "53"))
@@ -878,8 +962,8 @@ def dns_txt(name, server):
     return out
 
 
-def dns_visible(name, value):
-    for r in ACME_DNS_RESOLVERS:
+def dns_visible(name, value, servers=None):
+    for r in servers or ACME_DNS_RESOLVERS:
         try:
             if value in dns_txt(name, r): return True
         except (OSError, struct.error, IndexError, ValueError):
@@ -1002,6 +1086,8 @@ def _cleanup(m):
                 h01_remove(a["token"]) if m["method"] == "http-builtin" else webroot_del(m.get("webroot"), a["token"])
             elif a.get("cf_id"):
                 cf("DELETE", f"/zones/{a['cf_zone']}/dns_records/{a['cf_id']}")
+            elif a.get("loopia_zone"):
+                loopia_del(a)
         except AcmeError:
             pass
 
@@ -1067,17 +1153,23 @@ def pub_begin(pid):
                 for a in pend: webroot_put(m.get("webroot"), a["token"], a["keyauth"])
             elif m["method"] == "http-builtin":
                 for a in pend: h01_add(a["token"], a["keyauth"])
-            elif m["method"] == "dns-cloudflare":
+            elif m["method"] in ("dns-cloudflare", "dns-loopia"):
+                lp = m["method"] == "dns-loopia"
                 for a in pend:
-                    z = cf_zone(a["txt_name"])
-                    r = cf("POST", f"/zones/{z}/dns_records", {"type": "TXT", "name": a["txt_name"], "content": a["txt_value"], "ttl": 60, "comment": "ACME challenge (CA manager)"})
-                    a.update(cf_zone=z, cf_id=r["id"])
+                    if lp:
+                        a.update(loopia_add(a["txt_name"], a["txt_value"], {x["txt_value"] for x in pend}))
+                    else:
+                        z = cf_zone(a["txt_name"])
+                        r = cf("POST", f"/zones/{z}/dns_records", {"type": "TXT", "name": a["txt_name"], "content": a["txt_value"], "ttl": 60, "comment": "ACME challenge (CA manager)"})
+                        a.update(cf_zone=z, cf_id=r["id"])
                     m["order"]["auths"] = auths; psave(m)
-                deadline = time.time() + ACME_DNS_TIMEOUT
-                while not all(dns_visible(a["txt_name"], a["txt_value"]) for a in pend):
+                limit = LOOPIA_DNS_TIMEOUT if lp else ACME_DNS_TIMEOUT
+                servers = LOOPIA_NAMESERVERS if lp else None
+                deadline = time.time() + limit
+                while not all(dns_visible(a["txt_name"], a["txt_value"], servers) for a in pend):
                     if time.time() > deadline:
-                        raise AcmeError(f"TXT-posterna syntes inte i DNS inom {ACME_DNS_TIMEOUT} sekunder")
-                    time.sleep(5)
+                        raise AcmeError(f"TXT-posterna syntes inte i DNS inom {limit} sekunder")
+                    time.sleep(15 if lp else 5)
                 time.sleep(5)   # give the CA's resolvers a moment too
             elif pend:
                 m.update(state="awaiting_dns"); psave(m)
@@ -1188,6 +1280,7 @@ def pub_new(d):
     if method == "http-webroot":
         webroot = (d.get("webroot") or ACME_WEBROOT or "").strip(); webroot_dir(webroot)
     if method == "dns-cloudflare" and not CLOUDFLARE_API_TOKEN: raise ValueError("CLOUDFLARE_API_TOKEN saknas överst i filen")
+    if method == "dns-loopia" and not (LOOPIA_API_USER and LOOPIA_API_PASSWORD): raise ValueError("LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen")
     acc = os.path.join(ACC, provider, "account.json")
     if not d.get("agree") and not os.path.exists(acc): raise ValueError("Godkänn utfärdarens villkor för att skapa ett ACME-konto")
     base = ("wildcard-" if domains[0].startswith("*.") else "") + re.sub(r"[^a-z0-9]+", "-", domains[0]).strip("-")
@@ -1368,6 +1461,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.out(200, {"openssl": ossl("version").strip(), "dir": BASE, "items": items()})
             if p == "/api/public":
                 return self.out(200, {"items": pub_items(), "default": ACME_DEFAULT_PROVIDER, "cloudflare": bool(CLOUDFLARE_API_TOKEN),
+                    "loopia": bool(LOOPIA_API_USER and LOOPIA_API_PASSWORD), "loopiaWait": LOOPIA_DNS_TIMEOUT,
                     "webroot": ACME_WEBROOT, "httpPort": ACME_HTTP_PORT, "email": ACME_EMAIL, "autoRenew": ACME_AUTO_RENEW,
                     "providers": [{"id": k, "name": v["name"], "test": bool(v.get("test")), "eab": bool(v.get("eab")), "available": bool(v["url"]),
                                    "eabOk": all((ACME_EAB.get(k) or {}).get(x) for x in ("kid", "hmac_key"))} for k, v in ACME_PROVIDERS.items()]})
@@ -1763,6 +1857,8 @@ details.opt[open]{padding-bottom:14px}
 .errtxt{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink-2)!important}
 .hist{display:grid;gap:5px;font-size:13px;color:var(--ink-2)}
 .kinds.m4{grid-template-columns:repeat(2,minmax(0,1fr))}
+.kinds.m5{grid-template-columns:repeat(6,minmax(0,1fr))}.kinds.m5>.kc{grid-column:span 2}.kinds.m5>.kc[data-m^="http"]{grid-column:span 3}
+@media (max-width:700px){.kinds.m5{grid-template-columns:repeat(2,minmax(0,1fr))}.kinds.m5>.kc,.kinds.m5>.kc[data-m^="http"]{grid-column:auto}.kinds.m5>.kc[data-m="dns-loopia"]{grid-column:span 2}}
 #vPublic .health{margin-bottom:16px}
 /* sign-in */
 .login{min-height:100vh;display:grid;place-items:center;padding:20px}
@@ -2025,7 +2121,7 @@ td.fm{display:none}
   <div class="grid2">
    <div class="f full"><label for="pprov">Utfärdare</label><select id="pprov"></select><p class="hint" id="pprovh"></p></div>
    <div class="f full"><label for="pdomin">Domännamn</label><div class="tagbox" id="pdoms"><input id="pdomin" placeholder="t.ex. radius.example.se. Tryck Enter" autocomplete="off" spellcheck="false" autocapitalize="off"></div><p class="hint">Första namnet blir certifikatets namn. Wildcard, t.ex. *.example.se, kräver DNS-verifiering.</p></div>
-   <div class="f full"><span class="lbl">Verifiering av domänerna</span><div class="kinds m4" id="pmeth" role="group" aria-label="Verifiering"></div></div>
+   <div class="f full"><span class="lbl">Verifiering av domänerna</span><div class="kinds m5" id="pmeth" role="group" aria-label="Verifiering"></div></div>
    <div class="f full" id="pwebW"><label for="pweb">Webroot</label><input id="pweb" placeholder="/var/www/html" autocomplete="off" spellcheck="false"><p class="hint">Mappen som webbservern delar ut som http://domän/ på port 80. Hanteraren behöver skrivrätt i .well-known/acme-challenge.</p></div>
    <div class="f full"><p class="hint" id="pportH" style="margin:0"></p></div>
    <div class="f"><label for="palg">Nyckel</label><select id="palg"><option>P-256</option><option>P-384</option><option>RSA-2048</option><option>RSA-3072</option></select></div>
@@ -2251,7 +2347,7 @@ const TR={
 "Domännamn":"Domain names","t.ex. radius.example.se. Tryck Enter":"e.g. radius.example.com. Press Enter","Första namnet blir certifikatets namn. Wildcard, t.ex. *.example.se, kräver DNS-verifiering.":"The first name becomes the certificate name. A wildcard, e.g. *.example.com, requires DNS validation.",
 "Verifiering av domänerna":"Domain validation","Verifiering":"Validation","Webroot":"Webroot","Mappen som webbservern delar ut som http://domän/ på port 80. Hanteraren behöver skrivrätt i .well-known/acme-challenge.":"The folder the web server serves as http://domain/ on port 80. The manager needs write access to .well-known/acme-challenge.",
 "Standard":"Default","Förnya automatiskt":"Renew automatically","Jag godkänner utfärdarens villkor":"I accept the CA's terms","Läs villkoren":"Read the terms","Beställ certifikat":"Order certificate","Beställer…":"Ordering…",
-"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
+"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","DNS via Loopia":"DNS via Loopia","Automatiskt via Loopias API. Fungerar för wildcard.":"Automatic via the Loopia API. Works for wildcards.","Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":"Set LOOPIA_API_USER and LOOPIA_API_PASSWORD at the top of the file","LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen":"LOOPIA_API_USER and LOOPIA_API_PASSWORD are missing at the top of the file","Loopia: oväntat svar från API:t":"Loopia: unexpected response from the API","Loopia: för många anrop, försök igen om en stund":"Loopia: too many requests, try again in a while","Loopia: ogiltiga uppgifter":"Loopia: invalid data","Loopia: okänt fel":"Loopia: unknown error","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
 "Du lägger in en TXT-post själv. Fungerar för wildcard.":"You add a TXT record yourself. Works for wildcards.","Automatiskt via Cloudflares API. Fungerar för wildcard.":"Automatic via the Cloudflare API. Works for wildcards.","Filer läggs i en mapp som din webbserver delar ut på port 80.":"Files are placed in a folder your web server serves on port 80.","Hanteraren svarar själv på port 80 under verifieringen.":"The manager answers on port 80 itself during validation.",
 "Väntar på DNS":"Awaiting DNS","Beställer":"Ordering","Verifierar":"Validating","Utfärdar":"Issuing","Misslyckades":"Failed","Avbruten":"Cancelled","Förnyelse misslyckades":"Renewal failed","Behöver förnyas":"Needs renewal","Pågår":"In progress","Fel eller återkallade":"Failed or revoked",
 "Väntar på dig, behöver förnyas eller har fel":"Waiting for you, needs renewal or has errors","Förnyas automatiskt":"Renews automatically","Auto":"Auto","Test":"Test","Publikt certifikat":"Public certificate","Publikt":"Public",
@@ -2300,6 +2396,7 @@ const TRP=[
  [/^Wildcard \((.+)\) kräver DNS-verifiering$/,"A wildcard ($1) requires DNS validation"],[/^(.+) kräver EAB-nycklar\. Fyll i ACME_EAB överst i filen$/,r=>tr(r[1])+" requires EAB keys. Fill in ACME_EAB at the top of the file"],
  [/^Webroot-mappen (.+) finns inte$/,"The webroot folder $1 does not exist"],[/^Kunde inte nå (.+?): (.+)$/,"Could not reach $1: $2"],[/^ACME-katalogen svarade med fel (\d+)$/,"The ACME directory responded with error $1"],
  [/^Utfärdaren erbjuder inte (\S+) för (.+)$/,"The CA does not offer $1 for $2"],[/^Kunde inte lyssna på port (\d+): (.+?)\. Starta med behörighet för låga portar eller välj webroot$/,"Could not listen on port $1: $2. Start with permission for low ports or choose webroot"],
+ [/^TXT-posterna skapas hos Loopia och kontrolleras på Loopias namnservrar innan utfärdaren verifierar\. Loopia publicerar ändringar med fördröjning, så det kan ta upp till (\d+) minuter\.$/,"The TXT records are created at Loopia and checked on Loopia's name servers before the CA validates. Loopia publishes changes with a delay, so this can take up to $1 minutes."],[/^Loopia: fel användare\/lösenord eller saknad behörighet för (.+)$/,"Loopia: wrong user/password or missing permission for $1"],[/^Domänen för (.+) finns inte i Loopia-kontot$/,"The domain for $1 is not in the Loopia account"],[/^Loopia: HTTP (\d+)$/,"Loopia: HTTP $1"],
  [/^Kunde inte skriva till (.+?): (.+)$/,"Could not write to $1: $2"],[/^Hittade ingen Cloudflare-zon för (.+)\. Kontrollera att token har åtkomst till zonen$/,"No Cloudflare zone was found for $1. Check that the token has access to the zone"],
  [/^TXT-posterna syntes inte i DNS inom (\d+) sekunder$/,"The TXT records did not appear in DNS within $1 seconds"],[/^Utfärdaren svarade inte i tid \((verifiering|utfärdande)\)$/,r=>"The CA did not respond in time ("+(r[1]==="verifiering"?"validation":"issuance")+")"],
  [/^Verifieringen av (.+?) misslyckades: (.+)$/,"Validation of $1 failed: $2"],[/^Beställningen blev (\S+): (.*)$/,"The order became $1: $2"],
@@ -2517,9 +2614,9 @@ function pick(id){if(sel!==id&&dtab==="txt"&&item(id)&&item(id).deleted)dtab="in
  if(isPhone())openSheet();else if(innerWidth<1180)$("#detail").scrollIntoView({block:"start",behavior:"smooth"})}
 
 /* ---------- public certificates (ACME) ---------- */
-let PUBD={items:[],providers:[],cloudflare:false,webroot:"",httpPort:80,autoRenew:true},psel=null,pflt="all",pq="",pdtab="info",ptimer=null,pprev=null,pdoms=[],pmeth="dns-manual",pautoTouched=false;
-const ML={"dns-manual":"DNS manuellt","dns-cloudflare":"DNS via Cloudflare","http-webroot":"HTTP via webroot","http-builtin":"HTTP på port 80"};
-const MDESC={"dns-manual":"Du lägger in en TXT-post själv. Fungerar för wildcard.","dns-cloudflare":"Automatiskt via Cloudflares API. Fungerar för wildcard.","http-webroot":"Filer läggs i en mapp som din webbserver delar ut på port 80.","http-builtin":"Hanteraren svarar själv på port 80 under verifieringen."};
+let PUBD={items:[],providers:[],cloudflare:false,loopia:false,loopiaWait:1800,webroot:"",httpPort:80,autoRenew:true},psel=null,pflt="all",pq="",pdtab="info",ptimer=null,pprev=null,pdoms=[],pmeth="dns-manual",pautoTouched=false;
+const ML={"dns-manual":"DNS manuellt","dns-cloudflare":"DNS via Cloudflare","dns-loopia":"DNS via Loopia","http-webroot":"HTTP via webroot","http-builtin":"HTTP på port 80"};
+const MDESC={"dns-manual":"Du lägger in en TXT-post själv. Fungerar för wildcard.","dns-cloudflare":"Automatiskt via Cloudflares API. Fungerar för wildcard.","dns-loopia":"Automatiskt via Loopias API. Fungerar för wildcard.","http-webroot":"Filer läggs i en mapp som din webbserver delar ut på port 80.","http-builtin":"Hanteraren svarar själv på port 80 under verifieringen."};
 const PBUSY=["ordering","validating","issuing"],PSTEP={ordering:"Beställer",validating:"Verifierar",issuing:"Utfärdar"};
 const PSTAT={ok:"Giltiga",w:"Behöver förnyas",p:"Pågår",r:"Fel eller återkallade",x:"Utgångna"};
 const PRS={unspecified:"Ospecificerad",keyCompromise:"Nyckel komprometterad",superseded:"Ersatt av nytt certifikat",cessationOfOperation:"Används inte längre"};
@@ -2578,7 +2675,7 @@ function pstatusBox(m){
   ${recs.map((a,n)=>`<div class="txtrec"><span class="tl">Namn</span><span class="tv mono">${esc(a.txt_name)}</span><button class="btn icon sm ghost" type="button" data-copy="${esc(a.txt_name)}" data-msg="Kopierat." aria-label="Kopiera namnet" title="Kopiera">${ic("copy")}</button><span class="tl">Värde</span><span class="tv mono">${esc(a.txt_value)}</span><button class="btn icon sm ghost" type="button" data-copy="${esc(a.txt_value)}" data-msg="Kopierat." aria-label="Kopiera värdet" title="Kopiera">${ic("copy")}</button><span class="tl">Typ</span><span class="tv">TXT, TTL 60–300 sekunder</span><span></span><span class="tl">I DNS</span><span class="tv" id="uvis${n}">Inte kontrollerad</span><span></span></div>`).join("")}
   <div class="arow"><button class="btn" type="button" id="ucheck">${ic("search")}Kontrollera DNS</button><button class="btn pri" type="button" id="ucont">${ic("check")}Fortsätt verifieringen</button><button class="btn warn" type="button" id="ucancel">${ic("x")}Avbryt beställningen</button></div></div>`}
  if(PBUSY.includes(m.state)){const st=["ordering","validating","issuing"],i=st.indexOf(m.state);
-  const hint={"dns-cloudflare":"TXT-posterna skapas i Cloudflare och kontrolleras i DNS innan utfärdaren verifierar. Det kan ta några minuter.","http-builtin":"Hanteraren svarar på port "+PUBD.httpPort+" medan verifieringen pågår.","http-webroot":"Verifieringsfilerna ligger i "+(m.webroot||"")+"/.well-known/acme-challenge/ under verifieringen.","dns-manual":"Utfärdaren kontrollerar TXT-posterna."}[m.method];
+  const hint={"dns-cloudflare":"TXT-posterna skapas i Cloudflare och kontrolleras i DNS innan utfärdaren verifierar. Det kan ta några minuter.","dns-loopia":"TXT-posterna skapas hos Loopia och kontrolleras på Loopias namnservrar innan utfärdaren verifierar. Loopia publicerar ändringar med fördröjning, så det kan ta upp till "+Math.round(PUBD.loopiaWait/60)+" minuter.","http-builtin":"Hanteraren svarar på port "+PUBD.httpPort+" medan verifieringen pågår.","http-webroot":"Verifieringsfilerna ligger i "+(m.webroot||"")+"/.well-known/acme-challenge/ under verifieringen.","dns-manual":"Utfärdaren kontrollerar TXT-posterna."}[m.method];
   return `<div class="stepbox busy"><ol class="steps">${[["ordering","Beställer"],["validating","Verifierar domänerna"],["issuing","Utfärdar certifikatet"]].map((s,n)=>`<li class="${n<i?"done":n===i?"now":""}"><span class="dot"></span>${s[1]}</li>`).join("")}</ol><p>${esc(hint)}</p></div>`}
  if(m.state==="failed")return `<div class="act danger"><h3>${m.notAfter?"Förnyelsen misslyckades":"Beställningen misslyckades"}</h3><p class="errtxt">${esc(m.lastError||"")}</p><div class="arow"><button class="btn" type="button" id="uretry">${ic("refresh")}Försök igen</button></div></div>`;
  if(m.state==="cancelled")return `<div class="stepbox"><h3>Beställningen avbröts</h3><p>Inget certifikat utfärdades. Du kan försöka igen eller ta bort posten.</p><div class="arow"><button class="btn" type="button" id="uretry">${ic("refresh")}Försök igen</button></div></div>`;
@@ -2640,10 +2737,11 @@ function paddDom(){$("#pdomin").value.split(/[\s,;]+/).map(v=>v.trim().toLowerCa
 function setPMeth(k){pmeth=k;$$("#pmeth .kc").forEach(b=>b.setAttribute("aria-pressed",b.dataset.m===k));$("#pwebW").hidden=k!=="http-webroot";$("#pportH").hidden=k!=="http-builtin";
  const man=k==="dns-manual";$("#pauto").disabled=man;if(man)$("#pauto").checked=false;else if(!pautoTouched)$("#pauto").checked=PUBD.autoRenew;
  $("#pautoH").textContent=man?"Manuell DNS-verifiering kan inte förnyas automatiskt. Du får en markering när det är dags.":"Förnyas när utfärdaren föreslår det, annars när en tredjedel av giltighetstiden återstår."}
+function pdefMeth(){return PUBD.cloudflare?"dns-cloudflare":PUBD.loopia?"dns-loopia":"dns-manual"}
 function pmethUpd(){const wild=pdoms.some(d=>d.startsWith("*."));
- $$("#pmeth .kc").forEach(b=>{const m=b.dataset.m,off=(m==="dns-cloudflare"&&!PUBD.cloudflare)||(wild&&m.startsWith("http"));b.disabled=off;
-  b.title=m==="dns-cloudflare"&&!PUBD.cloudflare?"Sätt CLOUDFLARE_API_TOKEN överst i filen":wild&&m.startsWith("http")?"Wildcard kräver DNS-verifiering":""});
- if(wild&&pmeth.startsWith("http"))setPMeth(PUBD.cloudflare?"dns-cloudflare":"dns-manual")}
+ $$("#pmeth .kc").forEach(b=>{const m=b.dataset.m,off=(m==="dns-cloudflare"&&!PUBD.cloudflare)||(m==="dns-loopia"&&!PUBD.loopia)||(wild&&m.startsWith("http"));b.disabled=off;
+  b.title=m==="dns-cloudflare"&&!PUBD.cloudflare?"Sätt CLOUDFLARE_API_TOKEN överst i filen":m==="dns-loopia"&&!PUBD.loopia?"Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":wild&&m.startsWith("http")?"Wildcard kräver DNS-verifiering":""});
+ if(wild&&pmeth.startsWith("http"))setPMeth(pdefMeth())}
 async function pprovChange(){const id=$("#pprov").value;$("#pprovh").textContent="Hämtar uppgifter från utfärdaren…";$("#pprofW").hidden=true;$("#pprof").innerHTML='<option value="">Standard</option>';$("#pagreeW").hidden=false;$("#ptos").removeAttribute("href");
  try{const r=await api("/api/public/provider?id="+encodeURIComponent(id));if($("#pprov").value!==id)return;
   $("#pagreeW").hidden=!!r.account;if(r.tos)$("#ptos").href=r.tos;const pr=Object.entries(r.profiles||{});
@@ -2656,7 +2754,7 @@ function openPub(){const ps=PUBD.providers||[];
  pdoms=[];ptags();$("#pdomin").value="";$("#pweb").value=PUBD.webroot||"";$("#palg").value="P-256";$("#pagree").checked=false;$("#perr").textContent="";pautoTouched=false;
  $("#pportH").textContent="Port "+PUBD.httpPort+" måste vara ledig på den här datorn och nåbar från internet för alla domänerna.";
  $("#pemailH").textContent=PUBD.email?"Kontaktadress för kontot: "+PUBD.email:"Ingen kontaktadress är inställd. Sätt ACME_EMAIL överst i filen för att få viktiga meddelanden från utfärdaren.";
- pmethUpd();setPMeth(PUBD.cloudflare?"dns-cloudflare":"dns-manual");$("#dPub").showModal();$("#pdomin").focus();pprovChange()}
+ pmethUpd();setPMeth(pdefMeth());$("#dPub").showModal();$("#pdomin").focus();pprovChange()}
 async function pubNow(){paddDom();const b=$("#pgo");$("#perr").textContent="";
  if(!pdoms.length){$("#perr").textContent="Ange minst ett domännamn.";return}
  if(!$("#pagreeW").hidden&&!$("#pagree").checked){$("#perr").textContent="Godkänn utfärdarens villkor för att skapa ett ACME-konto.";return}
@@ -2872,7 +2970,7 @@ $("#publist").addEventListener("touchstart",e=>{const r=e.target.closest(".row")
 $("#publist").addEventListener("touchmove",e=>{if(lpXY&&Math.hypot(e.touches[0].clientX-lpXY[0],e.touches[0].clientY-lpXY[1])>10)clearTimeout(lpT)},{passive:true});
 $("#publist").addEventListener("touchend",e=>{clearTimeout(lpT);if(lpFired){e.preventDefault()}});
 $("#pdetail").addEventListener("click",e=>{const t=e.target.closest("[data-pdt]");if(t){pdtab=t.dataset.pdt;pdetail();const nb=$(`#pdetail [data-pdt="${pdtab}"]`);if(nb)nb.focus()}});
-$("#pmeth").innerHTML=["dns-manual","dns-cloudflare","http-webroot","http-builtin"].map(k=>`<button type="button" class="kc k-pub" data-m="${k}" aria-pressed="false"><b>${ML[k]}</b><span class="d">${MDESC[k]}</span></button>`).join("");
+$("#pmeth").innerHTML=["dns-manual","dns-cloudflare","dns-loopia","http-webroot","http-builtin"].map(k=>`<button type="button" class="kc k-pub" data-m="${k}" aria-pressed="false"><b>${ML[k]}</b><span class="d">${MDESC[k]}</span></button>`).join("");
 $("#pmeth").onclick=e=>{const b=e.target.closest(".kc");if(b&&!b.disabled)setPMeth(b.dataset.m)};
 $("#pdomin").onkeydown=e=>{if(e.key==="Enter"||e.key===","||e.key===" "){e.preventDefault();paddDom()}else if(e.key==="Backspace"&&!$("#pdomin").value&&pdoms.length){pdoms.pop();ptags();pmethUpd()}};
 $("#pdomin").onblur=paddDom;$("#pdomin").onpaste=()=>setTimeout(paddDom,0);
