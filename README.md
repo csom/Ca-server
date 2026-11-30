@@ -47,6 +47,9 @@ Everything lives in a single Python file. It uses only the Python standard libra
 - **Automatic renewal** – follows the CA's ACME Renewal Information (ARI, RFC 9773) window and falls back to renewing when one third of the lifetime remains. Renewals send `replaces` so the CA can link old and new orders.
 - **Revoke, delete, `.p12`** and file downloads, the same as for private certificates
 - **Server paths and symlink helpers** – each certificate shows its absolute file paths with copy buttons, plus ready-made `ln -s` commands, config lines and reload commands for nginx, Apache and FreeRADIUS
+- **Owner and permissions per certificate** – set owner, group and mode for the certificate/chain and for the key/`.p12`. Defaults come from `PUBLIC_CERT_MODE` (644) and `PUBLIC_KEY_MODE` (640). They are applied right away and again after every renewal.
+- **Service control** – reload or restart nginx, Apache and FreeRADIUS from the panel (Tools → Services, or the buttons in the symlink tab). The configuration test (`nginx -t`, `apache2ctl configtest`, `freeradius -XC`) runs first, and the service is left untouched if it fails.
+- **sudo when needed** – when the manager doesn't run as root, actions that need root ask for the sudo password. It is passed to `sudo` on stdin for that one action and is never stored or logged.
 - Interrupted orders are marked as failed on restart, so nothing hangs in a pending state
 
 ### Interface
@@ -130,7 +133,11 @@ All settings are plain variables at the top of `ca_server.py`. They are validate
 | `CLOUDFLARE_API_TOKEN` | `""` | Token with *Zone → DNS → Edit* |
 | `ACME_DNS_RESOLVERS` | `["1.1.1.1", "8.8.8.8"]` | Resolvers used to check that TXT records are visible |
 | `ACME_DNS_TIMEOUT` | `300` | Max seconds to wait for Cloudflare TXT records |
-| `PUBLIC_KEY_GROUP` | `""` | Group allowed to read public certificate keys (mode 640), e.g. `ssl-cert` |
+| `PUBLIC_CERT_MODE` | `0o644` | Default mode for `cert.pem` and `chain.pem` of public certificates |
+| `PUBLIC_KEY_MODE` | `0o640` | Default mode for `key.pem` and `bundle.p12` of public certificates |
+| `PUBLIC_KEY_GROUP` | `""` | Default group for public certificate keys, e.g. `ssl-cert`. Can be overridden per certificate. |
+| `SUDO_TIMEOUT` | `120` | Max seconds for a privileged command |
+| `SERVICES` | nginx, Apache, FreeRADIUS | Services that can be reloaded/restarted: `unit`, allowed `actions` and the config `test` command. Use `httpd`/`radiusd` on Red Hat-based systems. |
 | `LOOPIA_API_USER` | `""` | LoopiaAPI user, e.g. `name@loopiaapi` |
 | `LOOPIA_API_PASSWORD` | `""` | LoopiaAPI password |
 | `LOOPIA_CUSTOMER_NUMBER` | `""` | Only for resellers acting on a customer's account |
@@ -161,8 +168,9 @@ sudo ln -sfn $D/key.pem   /etc/freeradius/3.0/certs/radius-example-com.key.pem
 | `key.pem` | Private key (unencrypted): `ssl_certificate_key`, `SSLCertificateKeyFile`, `private_key_file` |
 | `cert.pem` | The certificate alone |
 
-- **Reload after renewal.** The service keeps the old certificate until it rereads the files: `systemctl reload nginx` / `reload apache2` / `restart freeradius`.
-- **Permissions.** Keys are mode 600 and owned by the user running the manager. nginx and Apache read them as root at startup, so that is fine. FreeRADIUS reads them as `freerad`, so set `PUBLIC_KEY_GROUP = "ssl-cert"` (Debian adds `freerad` to that group) and make sure the user running the manager is a member of the group too. The folders on the way to the files must be searchable (`x`) for the service user.
+- **Reload after renewal.** The service keeps the old certificate until it rereads the files. Use the reload/restart buttons in the detail view or under Tools → Services, or run `systemctl reload nginx` / `reload apache2` / `restart freeradius`.
+- **Permissions.** Certificates default to 644 and keys to 640, owned by the user running the manager. nginx and Apache read them as root at startup, so that is fine. FreeRADIUS reads them as `freerad`: under *Actions → Owner and permissions*, set the key's group to `freerad` (or `ssl-cert`). The folders on the way to the files must be searchable (`x`) for the service user.
+- **Renewal without sudo.** After a renewal the new files belong to the manager's user and the chosen owner/group is applied again. Changing the group only needs the manager's user to be a **member** of that group (`sudo usermod -aG freerad <user>`). Changing the *owner* to another user needs root. If the manager runs without root, the certificate is then flagged *Permissions pending* until you click *Apply now* and enter the sudo password. The simplest setup that needs no sudo at renewal: leave the owner empty, set the key group to `freerad`, and add the manager's user to that group.
 - **FreeRADIUS says `Failed parsing configuration item "private_key_file"`.** FreeRADIUS checks that it can open the file while reading its configuration, as `freerad`. Test with `sudo -u freerad cat /etc/freeradius/3.0/certs/<id>.key.pem > /dev/null && echo OK`, and use `namei -l` on the real path to find a folder without `x` (a `CA_DIR` under `/root` or a `700` home folder is the usual cause). The FreeRADIUS tab in the detail view warns when it finds such a folder.
 
 ---
@@ -201,6 +209,7 @@ To run it detached without systemd: `nohup python3 ca_server.py > ca.log 2>&1 &`
 
 ## Security notes
 
+- **Privileged actions** – changing the owner of files, config tests and service restarts run directly when the manager is root, otherwise through `sudo`. `sudo -n` is tried first, so a `NOPASSWD` sudoers rule works without prompting. Otherwise the panel asks for the password, which is sent to the manager over the same connection as everything else, so use HTTPS or keep the panel on localhost. Only the commands in `SERVICES` and `chown`/`chmod` on the certificate's own files can be run this way.
 - **Sign-in** – in-memory sessions with an `HttpOnly`, `SameSite=Strict` cookie. Passwords are compared in constant time, and each failed attempt is delayed by one second.
 - **CSRF** – every POST must carry an `X-Requested-With` header
 - **Headers** – strict Content-Security-Policy, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`

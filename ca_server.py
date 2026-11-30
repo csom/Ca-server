@@ -50,8 +50,19 @@ ACME_HTTP_PORT   = 80                  # must be reachable from the internet on 
 CLOUDFLARE_API_TOKEN = ""              # API token with Zone → DNS → Edit, for DNS-01 via Cloudflare
 ACME_DNS_RESOLVERS   = ["1.1.1.1", "8.8.8.8"]   # used to check that TXT records are visible before validation
 ACME_DNS_TIMEOUT     = 300             # max seconds to wait for Cloudflare TXT records to become visible
-PUBLIC_KEY_GROUP     = ""              # group allowed to read public certificate keys (chmod 640), e.g. "ssl-cert" so FreeRADIUS
-                                       # (user freerad) or another service can read them through a symbolic link
+PUBLIC_CERT_MODE     = 0o644           # default permissions for cert.pem and chain.pem of public certificates
+PUBLIC_KEY_MODE      = 0o640           # default permissions for key.pem and bundle.p12 of public certificates
+PUBLIC_KEY_GROUP     = ""              # default group for public certificate keys, e.g. "ssl-cert" so FreeRADIUS (user freerad)
+                                       # can read them through a symbolic link. Owner and group can also be set per certificate.
+SUDO_TIMEOUT         = 120             # max seconds for a privileged command (chown, chmod, config test, service restart)
+
+# Services that can be reloaded/restarted from the panel. "test" runs before the action; the action is skipped if it fails.
+# Unit names differ between distributions, e.g. "httpd" and "radiusd" on Red Hat-based systems.
+SERVICES = {
+    "nginx":      {"name": "nginx",      "unit": "nginx",      "actions": ["reload", "restart"], "test": ["nginx", "-t"]},
+    "apache":     {"name": "Apache",     "unit": "apache2",    "actions": ["reload", "restart"], "test": ["apache2ctl", "configtest"]},
+    "freeradius": {"name": "FreeRADIUS", "unit": "freeradius", "actions": ["restart"],           "test": ["freeradius", "-XC"]},
+}
 LOOPIA_API_USER        = ""            # LoopiaAPI user, e.g. "name@loopiaapi", for DNS-01 via Loopia
 LOOPIA_API_PASSWORD    = ""            # Loopia Customer Zone → Account settings → LoopiaAPI
 LOOPIA_CUSTOMER_NUMBER = ""            # only for resellers working on a customer's account
@@ -87,6 +98,16 @@ def _check_settings():
     if not isinstance(ACME_CHECK_HOURS, (int, float)) or ACME_CHECK_HOURS <= 0: errs.append("ACME_CHECK_HOURS must be greater than 0")
     if not isinstance(ACME_DNS_RESOLVERS, (list, tuple)) or not ACME_DNS_RESOLVERS: errs.append("ACME_DNS_RESOLVERS must be a non-empty list")
     if not isinstance(ACME_EAB, dict): errs.append("ACME_EAB must be a dict")
+    for k, v in (("PUBLIC_CERT_MODE", PUBLIC_CERT_MODE), ("PUBLIC_KEY_MODE", PUBLIC_KEY_MODE)):
+        if not isinstance(v, int) or not 0 <= v <= 0o777: errs.append(f"{k} must be an octal number such as 0o644")
+        elif v & 0o002: errs.append(f"{k} must not be writable by everyone")
+    if not isinstance(SERVICES, dict): errs.append("SERVICES must be a dict")
+    else:
+        for k, v in SERVICES.items():
+            if not re.fullmatch(r"[a-z0-9-]+", str(k)) or not isinstance(v, dict) or not re.fullmatch(r"[A-Za-z0-9@._-]+", str(v.get("unit", ""))):
+                errs.append(f"SERVICES[{k!r}]: needs a lowercase id and a valid \"unit\"")
+            elif not set(v.get("actions") or ["restart"]) <= {"reload", "restart"}:
+                errs.append(f"SERVICES[{k!r}]: actions can only be \"reload\" and \"restart\"")
     if PUBLIC_KEY_GROUP:
         try:
             import grp; grp.getgrnam(PUBLIC_KEY_GROUP)
@@ -1009,26 +1030,207 @@ def pub_items():
         m["files"] = [f for f in ("cert.pem", "chain.pem", "key.pem", "bundle.p12") if os.path.exists(os.path.join(PUB, pid, f))]
         m["busy"] = m.get("state") in BUSY
         m["dir"] = os.path.join(PUB, pid)
+        m["permWant"] = perm_want(m)
+        m["permNow"] = perm_now(m["dir"])
         ra = renew_at(m) if m.get("notAfter") else None
         m["renewAt"] = ra.isoformat() if ra else ""
         out.append(m)
     return out
 
 
-def pub_perms(dr):
-    """Let PUBLIC_KEY_GROUP read the private key and .p12 (mode 640). Certificates are already world-readable."""
-    if not PUBLIC_KEY_GROUP: return
+class NeedSudo(Exception):
+    """Raised when a command needs root and no (correct) sudo password was given."""
+
+
+def is_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def run_priv(cmd, pw=None, check=True):
+    """Run a command as root: directly if we are root, otherwise through sudo.
+    Without a password, sudo -n is tried (works with a NOPASSWD rule); NeedSudo is raised if it asks for one.
+    The password is only passed to sudo on stdin and never stored or logged."""
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    if is_root(): full, inp = list(cmd), None
+    elif pw: full, inp = ["sudo", "-S", "-k", "-p", "", "--"] + list(cmd), pw + "\n"
+    else: full, inp = ["sudo", "-n", "--"] + list(cmd), None
     try:
-        import grp; gid = grp.getgrnam(PUBLIC_KEY_GROUP).gr_gid
-    except (ImportError, KeyError): return
-    for f in ("key.pem", "bundle.p12"):
+        r = subprocess.run(full, input=inp, capture_output=True, text=True, timeout=SUDO_TIMEOUT, env=env)
+    except FileNotFoundError:
+        if not is_root() and not shutil.which("sudo"): raise ValueError("sudo är inte installerat. Kör hanteraren som root eller installera sudo.")
+        raise ValueError(f"Programmet {cmd[0]} finns inte på den här datorn")
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{cmd[0]} svarade inte inom {SUDO_TIMEOUT} sekunder")
+    err = (r.stderr or "").strip()
+    if r.returncode != 0 and not is_root():
+        low = err.lower()
+        if "password is required" in low or "terminal is required" in low or "askpass" in low:
+            raise NeedSudo("")
+        if "incorrect password" in low or "sorry, try again" in low or "no password was provided" in low:
+            raise NeedSudo("Fel sudo-lösenord")
+        if "not in the sudoers" in low or "not allowed to" in low or "may not run sudo" in low:
+            raise ValueError(f"Användaren {run_user()} får inte köra {cmd[0]} med sudo")
+        if "command not found" in low:
+            raise ValueError(f"Programmet {cmd[0]} finns inte på den här datorn")
+    if check and r.returncode != 0:
+        out = (err or (r.stdout or "").strip() or f"slutkod {r.returncode}").splitlines()
+        raise ValueError(f"{' '.join(cmd[:2])} misslyckades: " + " ".join(out[-3:])[:400])
+    return r
+
+
+def _uid(name):
+    import pwd
+    try: return pwd.getpwnam(name).pw_uid
+    except KeyError: raise ValueError(f"Användaren {name} finns inte")
+
+
+def _gid(name):
+    import grp
+    try: return grp.getgrnam(name).gr_gid
+    except KeyError: raise ValueError(f"Gruppen {name} finns inte")
+
+
+def _uname(uid):
+    try:
+        import pwd; return pwd.getpwuid(uid).pw_name
+    except (ImportError, KeyError): return str(uid)
+
+
+def _gname(gid):
+    try:
+        import grp; return grp.getgrgid(gid).gr_name
+    except (ImportError, KeyError): return str(gid)
+
+
+PERM_FILES = {"cert": ("cert.pem", "chain.pem"), "key": ("key.pem", "bundle.p12")}
+
+
+def perm_want(m):
+    """Effective owner, group and mode per file kind: the certificate's own choice, else the defaults at the top."""
+    p = m.get("perm") or {}
+    c, k = p.get("cert") or {}, p.get("key") or {}
+    return {"cert": {"user": c.get("user", ""), "group": c.get("group", ""), "mode": c.get("mode") or f"{PUBLIC_CERT_MODE:03o}"},
+            "key": {"user": k.get("user", ""), "group": k.get("group", PUBLIC_KEY_GROUP), "mode": k.get("mode") or f"{PUBLIC_KEY_MODE:03o}"}}
+
+
+def perm_now(dr):
+    out = {}
+    for kind, files in PERM_FILES.items():
+        f = os.path.join(dr, files[0])
+        if os.path.exists(f):
+            st = os.stat(f)
+            out[kind] = {"user": _uname(st.st_uid), "group": _gname(st.st_gid), "mode": f"{st.st_mode & 0o7777:03o}"}
+    out["managerCanRead"] = os.access(os.path.join(dr, "key.pem"), os.R_OK) if os.path.exists(os.path.join(dr, "key.pem")) else True
+    return out
+
+
+def perm_check(spec, kind):
+    """Validate {user, group, mode} from the panel."""
+    if not isinstance(spec, dict): raise ValueError("Ogiltiga rättigheter")
+    u, g, mo = (str(spec.get(x) or "").strip() for x in ("user", "group", "mode"))
+    for v in (u, g):
+        if v and not re.fullmatch(r"[a-z_][a-z0-9_.-]{0,31}\$?", v, re.I): raise ValueError(f"Ogiltigt namn: {v}")
+    if u: _uid(u)
+    if g: _gid(g)
+    if not re.fullmatch(r"0?[0-7]{3}", mo): raise ValueError(f"Rättigheterna ska anges som tre siffror 0–7, till exempel {'640' if kind == 'key' else '644'}")
+    if int(mo, 8) & 0o002: raise ValueError("Filerna får inte vara skrivbara för alla")
+    return {"user": u, "group": g, "mode": mo[-3:]}
+
+
+def pub_perms(dr, pw=None, files=None):
+    """Apply the wanted owner, group and mode to a public certificate's files.
+    `files` maps actual file names to a kind (used for the .new files before they replace the old ones).
+    Plain chmod/chgrp is tried first; only what needs root goes through run_priv. Returns True when all is applied."""
+    if not hasattr(os, "chown"): return True
+    pid = os.path.basename(dr.rstrip(os.sep))
+    try: m = pmeta(pid)
+    except (OSError, ValueError): return True
+    want = perm_want(m)
+    files = files or {f: k for k, fs in PERM_FILES.items() for f in fs}
+    priv = []
+    for f, kind in files.items():
         p = os.path.join(dr, f)
-        if not os.path.exists(p): continue
+        if not os.path.isfile(p) or os.path.islink(p): continue
+        w = want[kind]; mode = int(w["mode"], 8)
         try:
-            os.chown(p, -1, gid); os.chmod(p, 0o640)
-        except OSError as e:
-            sys.stderr.write(f"Could not give group {PUBLIC_KEY_GROUP} read access to {p}: {e} "
-                             f"(the user running the manager must be a member of the group)\n")
+            uid = _uid(w["user"]) if w["user"] else -1
+            gid = _gid(w["group"]) if w["group"] else -1
+        except (ValueError, ImportError) as e:
+            sys.stderr.write(f"Permissions for {p}: {e}\n"); continue
+        st = os.stat(p)
+        need_own = (uid != -1 and st.st_uid != uid) or (gid != -1 and st.st_gid != gid)
+        need_mode = (st.st_mode & 0o7777) != mode
+        if need_mode:
+            try: os.chmod(p, mode); need_mode = False
+            except PermissionError: pass
+        if need_own:
+            try: os.chown(p, uid, gid); need_own = False
+            except PermissionError: pass
+            if not need_own and (os.stat(p).st_mode & 0o7777) != mode:   # chown may clear bits; set the mode again
+                try: os.chmod(p, mode)
+                except PermissionError: need_mode = True
+        if need_own: priv.append(["chown", (w["user"] or "") + (":" + w["group"] if w["group"] else ""), "--", p])
+        if need_mode or need_own: priv.append(["chmod", w["mode"], "--", p])
+    for cmd in priv: run_priv(cmd, pw)
+    return True
+
+
+def pub_perms_bg(dr, files=None):
+    """Background variant (renewal, startup): never asks for a password, flags the certificate if sudo is needed."""
+    pid = os.path.basename(dr.rstrip(os.sep))
+    try:
+        pub_perms(dr, files=files)
+        ok, err = True, ""
+    except NeedSudo:
+        ok, err = False, ""
+    except ValueError as e:
+        ok, err = False, str(e)
+    try:
+        m = pmeta(pid)
+        if bool(m.get("permPending")) != (not ok) or m.get("permError", "") != err:
+            pupdate(pid, permPending=not ok, permError=err)
+            if not ok: pub_audit("perm_pending", m, error=err or "sudo krävs")
+    except (OSError, ValueError): pass
+    return ok
+
+
+def svc_list():
+    """Configured services with their systemd state. Reading the state needs no root."""
+    out = []
+    for sid, sv in SERVICES.items():
+        unit = sv["unit"]
+        load, active = "unknown", "unknown"
+        try:
+            r = subprocess.run(["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", unit], capture_output=True, text=True, timeout=10,
+                               env=dict(os.environ, LC_ALL="C"))
+            kv = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+            load, active = kv.get("LoadState", "unknown"), kv.get("ActiveState", "unknown")
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            load = "nosystemd"
+        out.append({"id": sid, "name": sv.get("name", sid), "unit": unit, "actions": sv.get("actions") or ["restart"],
+                    "test": " ".join(sv.get("test") or []), "load": load, "active": active})
+    return out
+
+
+def svc_action(sid, action, pw=None):
+    sv = SERVICES.get(sid)
+    if not sv: raise ValueError("Okänd tjänst")
+    if action not in (sv.get("actions") or ["restart"]): raise ValueError("Åtgärden finns inte för den här tjänsten")
+    st = next(x for x in svc_list() if x["id"] == sid)
+    if st["load"] == "nosystemd": raise ValueError("systemctl finns inte på den här datorn")
+    if st["load"] == "not-found": raise ValueError(f"Tjänsten {sv['unit']} finns inte på den här datorn")
+    test = ""
+    if sv.get("test"):
+        r = run_priv(sv["test"], pw, check=False)
+        test = ((r.stdout or "") + (r.stderr or "")).strip()
+        if r.returncode != 0:
+            audit("service_test_failed", {"id": sid, "cn": sv.get("name", sid), "kind": "service"}, attempted=action)
+            raise ValueError(f"Konfigurationstestet misslyckades, {sv.get('name', sid)} lämnades orörd: " + " ".join(test.splitlines()[-4:])[:600])
+    run_priv(["systemctl", action, sv["unit"]], pw)
+    time.sleep(1)
+    after = next(x for x in svc_list() if x["id"] == sid)
+    audit("service_" + action, {"id": sid, "cn": sv.get("name", sid), "kind": "service"}, active=after["active"])
+    return {"active": after["active"], "test": test[-2000:]}
 
 
 def path_block():
@@ -1052,6 +1254,15 @@ def path_block():
         if not (st.st_mode & 0o001 or (gid is not None and st.st_gid == gid and st.st_mode & 0o010)):
             return d
     return ""
+
+
+def sys_names(kind):
+    try:
+        if kind == "users":
+            import pwd; return sorted({x.pw_name for x in pwd.getpwall()})
+        import grp; return sorted({x.gr_name for x in grp.getgrall()})
+    except ImportError:
+        return []
 
 
 def run_user():
@@ -1290,12 +1501,13 @@ def _validate_issue(pid, ac):
     certs = certs_in(pem)
     if not certs: raise AcmeError("Utfärdaren skickade inget certifikat")
     with open(cnew, "w") as f: f.write("".join(certs))
+    with open(os.path.join(dr, "cert.new.pem"), "w") as f: f.write(certs[0])
+    pub_perms_bg(dr, {"key.new.pem": "key", "chain.new.pem": "cert", "cert.new.pem": "cert"})   # set owner/mode before the swap
     os.replace(knew, os.path.join(dr, "key.pem"))
     os.replace(cnew, os.path.join(dr, "chain.pem"))
-    with open(os.path.join(dr, "cert.new.pem"), "w") as f: f.write(certs[0])
     os.replace(os.path.join(dr, "cert.new.pem"), os.path.join(dr, "cert.pem"))   # same path every time, so symlinks keep working
     if os.path.exists(os.path.join(dr, "bundle.p12")): os.remove(os.path.join(dr, "bundle.p12"))
-    pub_perms(dr)
+    pub_perms_bg(dr)
     info = cert_info(os.path.join(dr, "cert.pem"))
     m = pmeta(pid)
     renewed = bool(m.get("notAfter"))
@@ -1398,9 +1610,24 @@ def pub_act(a, pid, d):
     if a == "p12":
         if not os.path.exists(os.path.join(dr, "key.pem")) or not os.path.exists(os.path.join(dr, "cert.pem")): raise ValueError("Det finns inget certifikat ännu")
         existed = os.path.exists(os.path.join(dr, "bundle.p12"))
+        if not os.access(os.path.join(dr, "key.pem"), os.R_OK): raise ValueError("Hanteraren kan inte läsa nyckeln med nuvarande ägare och rättigheter, så PKCS#12 kan inte skapas")
         mk_p12(dr, None, d.get("p12pw") or "", d.get("p12legacy"))
-        pub_perms(dr)
+        pub_perms_bg(dr, {"bundle.p12": "key"})
         pub_audit("p12", m, format="legacy" if d.get("p12legacy") else "modern", replaced=existed); return {}
+    if a == "perm":
+        new = {"cert": perm_check(d.get("cert"), "cert"), "key": perm_check(d.get("key"), "key")}
+        pupdate(pid, perm=new)
+        try:
+            pub_perms(dr, d.get("sudo") or None)
+        except NeedSudo:
+            pupdate(pid, permPending=True, permError=""); raise
+        pupdate(pid, permPending=False, permError="")
+        fmt = lambda x: f"{x['user'] or '-'}:{x['group'] or '-'} {x['mode']}"
+        pub_audit("perm", m, cert=fmt(new["cert"]), key=fmt(new["key"])); return {"now": perm_now(dr)}
+    if a == "applyperm":
+        pub_perms(dr, d.get("sudo") or None)
+        pupdate(pid, permPending=False, permError="")
+        pub_audit("perm_applied", m); return {"now": perm_now(dr)}
     if a == "delp12":
         p = os.path.join(dr, "bundle.p12")
         if not os.path.exists(p): raise ValueError("Det finns ingen PKCS#12-fil")
@@ -1520,9 +1747,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.out(200, {"items": pub_items(), "default": ACME_DEFAULT_PROVIDER, "cloudflare": bool(CLOUDFLARE_API_TOKEN),
                     "loopia": bool(LOOPIA_API_USER and LOOPIA_API_PASSWORD), "loopiaWait": LOOPIA_DNS_TIMEOUT,
                     "runUser": run_user(), "keyGroup": PUBLIC_KEY_GROUP, "pathBlock": path_block(),
+                    "root": is_root(), "permOk": hasattr(os, "chown"), "users": sys_names("users"), "groups": sys_names("groups"),
+                    "services": [{"id": k, "name": v.get("name", k), "actions": v.get("actions") or ["restart"]} for k, v in SERVICES.items()],
                     "webroot": ACME_WEBROOT, "httpPort": ACME_HTTP_PORT, "email": ACME_EMAIL, "autoRenew": ACME_AUTO_RENEW,
                     "providers": [{"id": k, "name": v["name"], "test": bool(v.get("test")), "eab": bool(v.get("eab")), "available": bool(v["url"]),
                                    "eabOk": all((ACME_EAB.get(k) or {}).get(x) for x in ("kid", "hmac_key"))} for k, v in ACME_PROVIDERS.items()]})
+            if p == "/api/services": return self.out(200, {"items": svc_list(), "root": is_root(), "user": run_user()})
             if p == "/api/public/provider":
                 return self.out(200, pub_provider(urllib.parse.parse_qs(u.query).get("id", [""])[0]))
             if p == "/api/public/detail":
@@ -1588,13 +1818,16 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.out(200, {"cleared": len(gone)})
             if self.path == "/api/link": return self.out(200, {"linked": link_all()})
             if self.path == "/api/public/order": return self.out(200, {"id": pub_new(d)})
-            pm = re.fullmatch(r"/api/public/(continue|checkdns|renew|cancel|autorenew|revoke|delete|p12|delp12)", self.path)
+            sm = re.fullmatch(r"/api/services/([a-z0-9-]+)/(reload|restart)", self.path)
+            if sm: return self.out(200, svc_action(sm[1], sm[2], d.get("sudo") or None))
+            pm = re.fullmatch(r"/api/public/(continue|checkdns|renew|cancel|autorenew|revoke|delete|p12|delp12|perm|applyperm)", self.path)
             if pm: return self.out(200, pub_act(pm[1], d.get("id", ""), d) or {"ok": True})
             if self.path in ("/api/delete", "/api/revoke", "/api/purge", "/api/crl", "/api/delcrl", "/api/p12", "/api/delp12"):
                 cid = d.get("id", "")
                 if not re.fullmatch(r"[a-z0-9-]+", cid) or not os.path.isdir(os.path.join(BASE, cid)): raise ValueError("Ogiltigt id")
                 act(self.path[5:], cid, d); return self.out(200, {"ok": True})
             self.out(404, {"error": "Hittades inte"})
+        except NeedSudo as e: self.out(200, {"needSudo": True, "sudoError": str(e), "user": run_user()})
         except Exception as e: self.out(400, {"error": str(e)})
 
 
@@ -1700,6 +1933,7 @@ main{padding:20px 24px 48px;min-width:0}
 .pill{display:inline-flex;align-items:center;font-size:12px;font-weight:600;padding:1px 9px;border-radius:99px;background:var(--ss);color:var(--sc);white-space:nowrap}
 .flag{display:inline-flex;align-items:center;font-size:11px;font-weight:650;padding:0 6px;border-radius:4px;color:var(--server);background:color-mix(in srgb,var(--server) 12%,transparent);border:1px solid color-mix(in srgb,var(--server) 32%,transparent);white-space:nowrap}
 .flag.fe{color:var(--muted);background:none;border-color:var(--line)}
+.flag.fw{color:var(--warn);background:var(--warn-soft);border-color:transparent}
 /* overview */
 .health{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-l);padding:16px 18px;margin-bottom:16px}
 .htitle{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:12px}
@@ -1795,6 +2029,13 @@ h3.sec{font-size:13.5px;font-weight:650;margin:22px 0 8px}
 .fileln span{display:block;font-size:12.5px;color:var(--muted)}
 .fileln .i{color:var(--accent)}
 .act{padding:16px 0;border-top:1px solid var(--line-2)}
+.permk{margin:12px 0 0}.permk h4{margin:0 0 6px;font-size:13px;font-weight:600;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline}.permk h4 .now{font:500 12px ui-monospace,Menlo,monospace;color:var(--muted)}
+.permr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 92px;gap:8px}.permr label{display:block;font-size:12px;color:var(--muted);margin:0 0 3px}.permr input{width:100%}
+.act .warnbox{margin:0 0 10px;padding:8px 10px;border-radius:var(--r-s);background:var(--warn-soft);color:var(--warn);font-size:13px;font-weight:500}
+.svcl{display:grid;gap:8px}.svc{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-s);background:var(--surface)}
+.svc .sn{font-weight:600}.svc .su{font:12px ui-monospace,Menlo,monospace;color:var(--muted);overflow-wrap:anywhere}.svc .arow{grid-column:1/-1}
+.svcb{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.serr{color:var(--bad);font-size:13px;font-weight:500;margin:8px 0 0}.sinfo{font-size:12.5px;color:var(--muted);margin:10px 0 0}
 .act:first-child{border-top:0;padding-top:0}
 .act h3{margin:0 0 3px;font-size:14px;font-weight:650}
 .act p{margin:0 0 10px;font-size:13px;color:var(--muted)}
@@ -2138,7 +2379,7 @@ td.fm{display:none}
  </div>
  <div id="vFiles" class="view" hidden><section class="pane"><div class="sc"><table id="files"></table></div></section></div>
  <div id="vLog" class="view" hidden><section class="pane">
-  <div class="toolbar"><select id="logf" style="width:auto" aria-label="Filtrera händelser"><option value="">Alla händelser</option><option value="new">Utfärdat, importerat och signerat</option><option value="rev">Återkallelser</option><option value="del">Raderingar</option><option value="crl">CRL</option><option value="p12">PKCS#12</option><option value="pub">Publika certifikat</option><option value="auth">Inloggningar</option></select><span class="muted" id="logn" style="margin-right:auto;font-size:13px"></span><button class="btn" type="button" data-act="dllog" id="dllogb"></button></div>
+  <div class="toolbar"><select id="logf" style="width:auto" aria-label="Filtrera händelser"><option value="">Alla händelser</option><option value="new">Utfärdat, importerat och signerat</option><option value="rev">Återkallelser</option><option value="del">Raderingar</option><option value="crl">CRL</option><option value="p12">PKCS#12</option><option value="pub">Publika certifikat</option><option value="svc">Tjänster</option><option value="auth">Inloggningar</option></select><span class="muted" id="logn" style="margin-right:auto;font-size:13px"></span><button class="btn" type="button" data-act="dllog" id="dllogb"></button></div>
   <div class="sc"><table id="aud"></table></div></section></div>
 </main>
 </div>
@@ -2247,6 +2488,17 @@ td.fm{display:none}
  <div class="df"><button class="btn" type="button" id="aNo">Avbryt</button><button class="btn" type="button" id="aOk">Bekräfta</button></div>
 </dialog>
 
+<dialog class="dlg" id="dSudo" aria-labelledby="sT">
+ <div class="dh"><h2 id="sT">Sudo-lösenord krävs</h2></div>
+ <div class="db"><p id="sB"></p><div class="f"><label for="sIn" id="sL">Lösenord</label><input id="sIn" type="password" autocomplete="current-password" spellcheck="false"></div><p class="serr" id="sErr" hidden></p><p class="sinfo">Lösenordet skickas bara till sudo för den här åtgärden och sparas inte.</p></div>
+ <div class="df"><button class="btn" type="button" id="sNo">Avbryt</button><button class="btn pri" type="button" id="sOk">Fortsätt</button></div>
+</dialog>
+
+<dialog class="dlg" id="dSvc" aria-labelledby="svT">
+ <div class="dh"><h2 id="svT">Tjänster</h2><button class="btn icon ghost xbtn" type="button" data-close aria-label="Stäng"></button></div>
+ <div class="db"><p class="sinfo" style="margin:0 0 12px">Läs om eller starta om tjänster som använder certifikaten. Konfigurationen testas först, och tjänsten lämnas orörd om testet misslyckas.</p><div class="svcl" id="svcl"></div></div>
+</dialog>
+
 <dialog class="dlg" id="dPal" aria-label="Sök och kommandon">
  <div class="pin"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"/></svg><input id="pq" placeholder="Sök certifikat eller skriv ett kommando" autocomplete="off" spellcheck="false" role="combobox" aria-controls="plist" aria-expanded="true"></div>
  <div class="plist" id="plist" role="listbox"></div>
@@ -2260,8 +2512,8 @@ const KDESC={root:"Självsignerad toppnivå i ett nytt träd.",sub:"Utfärdar un
 let DAYS={root:3650,sub:1825,server:397,client:365};
 let CFG={auth:false,loggedIn:true,user:null,defaults:{org:"",cc:"SE",rootAlg:"P-384",alg:"P-256",days:DAYS,crlDays:90}};
 const RS={unspecified:"Ospecificerad",keyCompromise:"Nyckel komprometterad",superseded:"Ersatt av nytt certifikat",cessationOfOperation:"Används inte längre",affiliationChanged:"Tillhörighet ändrad"};
-const AL={acme_order:"Publik beställning",acme_issued:"Publikt utfärdat",acme_renewed:"Publikt förnyat",acme_renew_start:"Förnyelse startad",acme_failed:"Beställning misslyckades",acme_revoked:"Återkallat hos utfärdaren",acme_deleted:"Publikt borttaget",acme_cancel:"Beställning avbruten",acme_autorenew:"Automatisk förnyelse ändrad",acme_due:"Behöver förnyas",login:"Inloggning",login_failed:"Misslyckad inloggning",logout:"Utloggning",issue:"Utfärdat",import:"Importerat",csr_new:"CSR skapad",csr_import:"CSR importerad",sign:"CSR signerad",revoke:"Återkallat",delete:"Raderat",purge:"Rensat från listan",csr_delete:"CSR raderad",delcrl:"CRL borttagen",p12:"PKCS#12 skapad",delp12:"PKCS#12 borttagen",crl:"CRL förnyad"};
-const LOGG={new:["issue","import","csr_new","csr_import","sign"],rev:["revoke"],del:["delete","purge","csr_delete","delp12","delcrl"],crl:["crl","delcrl"],p12:["p12","delp12"],auth:["login","login_failed","logout"],pub:["acme_order","acme_issued","acme_renewed","acme_renew_start","acme_failed","acme_revoked","acme_deleted","acme_cancel","acme_autorenew","acme_due"]};
+const AL={acme_order:"Publik beställning",acme_issued:"Publikt utfärdat",acme_renewed:"Publikt förnyat",acme_renew_start:"Förnyelse startad",acme_failed:"Beställning misslyckades",acme_revoked:"Återkallat hos utfärdaren",acme_deleted:"Publikt borttaget",acme_cancel:"Beställning avbruten",acme_autorenew:"Automatisk förnyelse ändrad",acme_due:"Behöver förnyas",perm:"Rättigheter ändrade",perm_applied:"Rättigheter tillämpade",perm_pending:"Rättigheter väntar på sudo",service_reload:"Tjänst omläst",service_restart:"Tjänst omstartad",service_test_failed:"Konfigurationstest misslyckades",login:"Inloggning",login_failed:"Misslyckad inloggning",logout:"Utloggning",issue:"Utfärdat",import:"Importerat",csr_new:"CSR skapad",csr_import:"CSR importerad",sign:"CSR signerad",revoke:"Återkallat",delete:"Raderat",purge:"Rensat från listan",csr_delete:"CSR raderad",delcrl:"CRL borttagen",p12:"PKCS#12 skapad",delp12:"PKCS#12 borttagen",crl:"CRL förnyad"};
+const LOGG={new:["issue","import","csr_new","csr_import","sign"],rev:["revoke"],del:["delete","purge","csr_delete","delp12","delcrl"],crl:["crl","delcrl"],p12:["p12","delp12"],auth:["login","login_failed","logout"],pub:["acme_order","acme_issued","acme_renewed","acme_renew_start","acme_failed","acme_revoked","acme_deleted","acme_cancel","acme_autorenew","acme_due","perm","perm_applied","perm_pending"],svc:["service_reload","service_restart","service_test_failed"]};
 const STAT={ok:"Giltiga",w:"Går ut snart",x:"Utgångna",r:"Återkallade",p:"Väntande CSR",d:"Raderade"};
 const SCOL={ok:"var(--ok)",w:"var(--warn)",x:"var(--exp)",r:"var(--bad)",p:"var(--csr)",d:"var(--gone)"};
 const FCOLS=["cert.pem","key.pem","req.csr","chain.pem","bundle.p12","crl.pem"];
@@ -2408,7 +2660,7 @@ const TR={
 "Domännamn":"Domain names","t.ex. radius.example.se. Tryck Enter":"e.g. radius.example.com. Press Enter","Första namnet blir certifikatets namn. Wildcard, t.ex. *.example.se, kräver DNS-verifiering.":"The first name becomes the certificate name. A wildcard, e.g. *.example.com, requires DNS validation.",
 "Verifiering av domänerna":"Domain validation","Verifiering":"Validation","Webroot":"Webroot","Mappen som webbservern delar ut som http://domän/ på port 80. Hanteraren behöver skrivrätt i .well-known/acme-challenge.":"The folder the web server serves as http://domain/ on port 80. The manager needs write access to .well-known/acme-challenge.",
 "Standard":"Default","Förnya automatiskt":"Renew automatically","Jag godkänner utfärdarens villkor":"I accept the CA's terms","Läs villkoren":"Read the terms","Beställ certifikat":"Order certificate","Beställer…":"Ordering…",
-"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","DNS via Loopia":"DNS via Loopia","Sökvägar på servern":"Paths on the server","Mapp":"Folder","Nyckel":"Key","Certifikat":"Certificate","Symbolisk länk":"Symbolic link","Tjänst":"Service","Skapa länkarna":"Create the links","I server-blocket":"In the server block","I VirtualHost-blocket":"In the VirtualHost block","I mods-available/eap, under tls-config tls-common":"In mods-available/eap, under tls-config tls-common","Efter varje förnyelse":"After each renewal","Kopiera kommandona":"Copy the commands","Kopiera konfigurationen":"Copy the configuration","Kopiera kommandot":"Copy the command","Kontrollera att freerad kan läsa nyckeln":"Check that freerad can read the key","Kopiera sökvägen":"Copy the path","Sökvägen kopierades.":"Path copied.","Filerna skrivs om på samma sökväg vid varje förnyelse, så länkarna pekar alltid på det aktuella certifikatet. Tjänsten behöver läsas om efter förnyelsen för att börja använda det.":"The files are rewritten at the same path on every renewal, so the links always point to the current certificate. The service needs to be reloaded after renewal to start using it.","Automatiskt via Loopias API. Fungerar för wildcard.":"Automatic via the Loopia API. Works for wildcards.","Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":"Set LOOPIA_API_USER and LOOPIA_API_PASSWORD at the top of the file","LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen":"LOOPIA_API_USER and LOOPIA_API_PASSWORD are missing at the top of the file","Loopia: oväntat svar från API:t":"Loopia: unexpected response from the API","Loopia: för många anrop, försök igen om en stund":"Loopia: too many requests, try again in a while","Loopia: ogiltiga uppgifter":"Loopia: invalid data","Loopia: okänt fel":"Loopia: unknown error","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
+"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","DNS via Loopia":"DNS via Loopia","Sudo-lösenord krävs":"Sudo password required","Lösenordet skickas bara till sudo för den här åtgärden och sparas inte.":"The password is only passed to sudo for this action and is not stored.","Fortsätt":"Continue","Tjänster":"Services","Läs om eller starta om tjänster som använder certifikaten. Konfigurationen testas först, och tjänsten lämnas orörd om testet misslyckas.":"Reload or restart services that use the certificates. The configuration is tested first, and the service is left untouched if the test fails.","Aktiv":"Active","Stoppad":"Stopped","Fel":"Failed","Startar":"Starting","Läser om":"Reloading","Stoppas":"Stopping","systemctl saknas":"systemctl missing","Finns inte":"Not installed","Läs om":"Reload","Starta om":"Restart","Inga tjänster är inställda i SERVICES.":"No services are configured in SERVICES.","Läser status…":"Reading status…","Rättigheter väntar":"Permissions pending","Ägare och rättigheter":"Owner and permissions","Tillämpas direkt och igen efter varje förnyelse. Tomma fält för ägare och grupp lämnar dem oförändrade. Ändringar som kräver root frågar efter sudo-lösenord.":"Applied right away and again after every renewal. Empty owner and group fields leave them unchanged. Changes that need root ask for the sudo password.","Rättigheterna är inte tillämpade, eftersom det kräver sudo. Tillämpa dem nu.":"The permissions have not been applied because that requires sudo. Apply them now.","Certifikat och kedja":"Certificate and chain","Ägare":"Owner","Grupp":"Group","Rättigheter":"Permissions","oförändrad":"unchanged","Hanteraren kan inte läsa nyckeln med nuvarande inställning, så PKCS#12 kan inte skapas. Förnyelse fungerar ändå.":"The manager can't read the key with the current setting, so PKCS#12 can't be created. Renewal still works.","Spara och tillämpa":"Save and apply","Tillämpa nu":"Apply now","Göra nyckeln läsbar för alla?":"Make the key readable by everyone?","Spara ändå":"Save anyway","Att ändra ägare för filerna kräver root-behörighet.":"Changing the owner of the files requires root privileges.","Tjänster: läs om eller starta om":"Services: reload or restart","Nyckeln ägs av freerad, så FreeRADIUS kan läsa den.":"The key is owned by freerad, so FreeRADIUS can read it.","Fel sudo-lösenord":"Wrong sudo password","Hanteraren kan inte läsa nyckeln med nuvarande ägare och rättigheter, så PKCS#12 kan inte skapas":"The manager can't read the key with the current owner and permissions, so PKCS#12 can't be created","sudo är inte installerat. Kör hanteraren som root eller installera sudo.":"sudo is not installed. Run the manager as root or install sudo.","Okänd tjänst":"Unknown service","Åtgärden finns inte för den här tjänsten":"That action isn't available for this service","systemctl finns inte på den här datorn":"systemctl is not available on this computer","Filerna får inte vara skrivbara för alla":"The files must not be writable by everyone","Ogiltiga rättigheter":"Invalid permissions","Rättigheter ändrade":"Permissions changed","Rättigheter tillämpade":"Permissions applied","Rättigheter väntar på sudo":"Permissions waiting for sudo","Tjänst omläst":"Service reloaded","Tjänst omstartad":"Service restarted","Konfigurationstest misslyckades":"Configuration test failed","sudo krävs":"sudo required","Sökvägar på servern":"Paths on the server","Mapp":"Folder","Nyckel":"Key","Certifikat":"Certificate","Symbolisk länk":"Symbolic link","Tjänst":"Service","Skapa länkarna":"Create the links","I server-blocket":"In the server block","I VirtualHost-blocket":"In the VirtualHost block","I mods-available/eap, under tls-config tls-common":"In mods-available/eap, under tls-config tls-common","Efter varje förnyelse":"After each renewal","Kopiera kommandona":"Copy the commands","Kopiera konfigurationen":"Copy the configuration","Kopiera kommandot":"Copy the command","Kontrollera att freerad kan läsa nyckeln":"Check that freerad can read the key","Kopiera sökvägen":"Copy the path","Sökvägen kopierades.":"Path copied.","Filerna skrivs om på samma sökväg vid varje förnyelse, så länkarna pekar alltid på det aktuella certifikatet. Tjänsten behöver läsas om efter förnyelsen för att börja använda det.":"The files are rewritten at the same path on every renewal, so the links always point to the current certificate. The service needs to be reloaded after renewal to start using it.","Automatiskt via Loopias API. Fungerar för wildcard.":"Automatic via the Loopia API. Works for wildcards.","Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":"Set LOOPIA_API_USER and LOOPIA_API_PASSWORD at the top of the file","LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen":"LOOPIA_API_USER and LOOPIA_API_PASSWORD are missing at the top of the file","Loopia: oväntat svar från API:t":"Loopia: unexpected response from the API","Loopia: för många anrop, försök igen om en stund":"Loopia: too many requests, try again in a while","Loopia: ogiltiga uppgifter":"Loopia: invalid data","Loopia: okänt fel":"Loopia: unknown error","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
 "Du lägger in en TXT-post själv. Fungerar för wildcard.":"You add a TXT record yourself. Works for wildcards.","Automatiskt via Cloudflares API. Fungerar för wildcard.":"Automatic via the Cloudflare API. Works for wildcards.","Filer läggs i en mapp som din webbserver delar ut på port 80.":"Files are placed in a folder your web server serves on port 80.","Hanteraren svarar själv på port 80 under verifieringen.":"The manager answers on port 80 itself during validation.",
 "Väntar på DNS":"Awaiting DNS","Beställer":"Ordering","Verifierar":"Validating","Utfärdar":"Issuing","Misslyckades":"Failed","Avbruten":"Cancelled","Förnyelse misslyckades":"Renewal failed","Behöver förnyas":"Needs renewal","Pågår":"In progress","Fel eller återkallade":"Failed or revoked",
 "Väntar på dig, behöver förnyas eller har fel":"Waiting for you, needs renewal or has errors","Förnyas automatiskt":"Renews automatically","Auto":"Auto","Test":"Test","Publikt certifikat":"Public certificate","Publikt":"Public",
@@ -2460,6 +2712,15 @@ const TRP=[
  [/^TXT-posterna skapas hos Loopia och kontrolleras på Loopias namnservrar innan utfärdaren verifierar\. Loopia publicerar ändringar med fördröjning, så det kan ta upp till (\d+) minuter\.$/,"The TXT records are created at Loopia and checked on Loopia's name servers before the CA validates. Loopia publishes changes with a delay, so this can take up to $1 minutes."],[/^Loopia: fel användare\/lösenord eller saknad behörighet för (.+)$/,"Loopia: wrong user/password or missing permission for $1"],[/^Domänen för (.+) finns inte i Loopia-kontot$/,"The domain for $1 is not in the Loopia account"],[/^Loopia: HTTP (\d+)$/,"Loopia: HTTP $1"],
  [/^Nyckeln kan läsas av gruppen (.+)\. Användaren freerad måste vara medlem i den gruppen\.$/,"The key can be read by the group $1. The freerad user must be a member of that group."],[/^Nyckeln kan bara läsas av användaren (.+?)\. FreeRADIUS läser filerna som användaren freerad\. Sätt PUBLIC_KEY_GROUP överst i filen, till exempel till ssl-cert, så att freerad får läsrätt\.$/,"Only the user $1 can read the key. FreeRADIUS reads the files as the user freerad. Set PUBLIC_KEY_GROUP at the top of the file, for example to ssl-cert, so freerad gets read access."],
  [/^Mappen (.+?) går inte att passera för andra användare, så freerad kommer inte åt filerna via länken\. Ge mappen sökbehörighet \(sudo chmod o\+x (.+?)\) eller flytta CA_DIR, till exempel till (.+)\.$/,"The folder $1 can't be passed through by other users, so freerad can't reach the files through the link. Make the folder searchable (sudo chmod o+x $2) or move CA_DIR, for example to $3."],
+ [/^Lösenord för (.*)$/,"Password for $1"],[/^Att läsa om (.+) kräver root-behörighet\.$/,"Reloading $1 requires root privileges."],[/^Att starta om (.+) kräver root-behörighet\.$/,"Restarting $1 requires root privileges."],
+ [/^(.+) kör inte efter åtgärden \((.+)\)\.$/,"$1 is not running after the action ($2)."],[/^(.+) lästes om\.$/,"$1 was reloaded."],[/^(.+) startades om\.$/,"$1 was restarted."],[/^Läs om (\S+)$/,"Reload $1"],[/^Starta om (\S+)$/,"Restart $1"],
+ [/^Rättigheterna för (.+) har tillämpats\.$/,"The permissions for $1 have been applied."],[/^Rättigheterna ska anges som tre siffror 0–7, till exempel (\d+)\.?$/,"Enter the permissions as three digits 0–7, for example $1."],
+ [/^Med (\d+) kan alla användare på datorn läsa den privata nyckeln för (.+)\.$/,"With $1, every user on the computer can read the private key for $2."],
+ [/^Nyckeln har gruppen (.+?)\. Användaren freerad måste vara medlem i den gruppen, annars ange freerad som ägare eller grupp under Åtgärder\.$/,"The key has the group $1. The freerad user must be a member of that group, otherwise set freerad as owner or group under Actions."],
+ [/^Nyckeln kan bara läsas av ägaren (.*?)\. FreeRADIUS läser filerna som användaren freerad\. Ange freerad som ägare eller grupp för nyckeln under Åtgärder\.$/,"Only the owner $1 can read the key. FreeRADIUS reads the files as the user freerad. Set freerad as owner or group for the key under Actions."],
+ [/^Användaren (.+) får inte köra (.+) med sudo$/,"The user $1 is not allowed to run $2 with sudo"],[/^Användaren (.+) finns inte$/,"The user $1 does not exist"],[/^Gruppen (.+) finns inte$/,"The group $1 does not exist"],[/^Ogiltigt namn: (.+)$/,"Invalid name: $1"],
+ [/^Programmet (.+) finns inte på den här datorn$/,"The program $1 is not installed on this computer"],[/^Tjänsten (.+) finns inte på den här datorn$/,"The service $1 is not installed on this computer"],[/^(.+) svarade inte inom (\d+) sekunder$/,"$1 did not respond within $2 seconds"],
+ [/^Konfigurationstestet misslyckades, (.+?) lämnades orörd: ([\s\S]*)$/,"The configuration test failed, $1 was left untouched: $2"],
  [/^Kunde inte skriva till (.+?): (.+)$/,"Could not write to $1: $2"],[/^Hittade ingen Cloudflare-zon för (.+)\. Kontrollera att token har åtkomst till zonen$/,"No Cloudflare zone was found for $1. Check that the token has access to the zone"],
  [/^TXT-posterna syntes inte i DNS inom (\d+) sekunder$/,"The TXT records did not appear in DNS within $1 seconds"],[/^Utfärdaren svarade inte i tid \((verifiering|utfärdande)\)$/,r=>"The CA did not respond in time ("+(r[1]==="verifiering"?"validation":"issuance")+")"],
  [/^Verifieringen av (.+?) misslyckades: (.+)$/,"Validation of $1 failed: $2"],[/^Beställningen blev (\S+): (.*)$/,"The order became $1: $2"],
@@ -2495,6 +2756,7 @@ const TRP=[
  [/^Certifikatet har (\d+) underordnade certifikat\. Bekräfta för att radera även dessa\.$/,r=>"The certificate has "+pl(r[1],"subordinate certificate","subordinate certificates")+". Confirm to delete them as well."],
  [/^Tema: (ljust|mörkt|följer systemet)$/,r=>"Theme: "+{ljust:"light","mörkt":"dark","följer systemet":"follows the system"}[r[1]]],
  [/^Träd: (.+)$/,"Tree: $1"],
+ [/^(\S+(?: -\S+)?) misslyckades: ([\s\S]+)$/,"$1 failed: $2"],
  [/^([^:]{1,40}): (.+)$/,r=>TR[r[1]]!==undefined?TR[r[1]]+": "+tr(r[2]):undefined],
  [/^utfärdare: (.+)$/,"issuer: $1"],[/^format: (.+)$/,r=>"format: "+tr(r[1])]
 ];
@@ -2600,6 +2862,26 @@ function ask(o){return new Promise(res=>{const d=$("#dAsk"),ok=$("#aOk"),inp=$("
  inp.onkeydown=e=>{if(e.key==="Enter"&&!ok.disabled){e.preventDefault();fin(true)}};
  ok.onclick=()=>fin(true);$("#aNo").onclick=()=>fin(false);d.onclose=()=>fin(false);
  d.showModal();(o.typeName?inp:(o.danger?$("#aNo"):ok)).focus()})}
+function sudoPw(desc,err,user){return new Promise(res=>{const d=$("#dSudo"),inp=$("#sIn"),e=$("#sErr");let done=false;
+ $("#sB").textContent=desc;$("#sL").textContent="Lösenord för "+(user||PUBD.runUser||"");e.hidden=!err;e.textContent=err||"";inp.value="";
+ const fin=v=>{if(done)return;done=true;if(d.open)d.close();inp.value="";res(v)};
+ $("#sOk").onclick=()=>{if(inp.value)fin(inp.value);else inp.focus()};inp.onkeydown=ev=>{if(ev.key==="Enter"&&inp.value){ev.preventDefault();fin(inp.value)}};
+ $("#sNo").onclick=()=>fin(null);d.onclose=()=>fin(null);d.showModal();inp.focus()})}
+async function sapi(u,b,desc){let r=await api(u,b);while(r&&r.needSudo){const pw=await sudoPw(desc,r.sudoError,r.user);if(pw===null)return null;r=await api(u,Object.assign({},b,{sudo:pw}))}return r}
+const SVST={active:["Aktiv","ok"],inactive:["Stoppad","d"],failed:["Fel","r"],activating:["Startar","w"],reloading:["Läser om","w"],deactivating:["Stoppas","w"]};
+let SVC=[];
+async function svcLoad(){try{const r=await api("/api/services");SVC=r.items}catch(e){if(!e.auth)toast(e.message,"bad");return}
+ $("#svcl").innerHTML=SVC.map(x=>{const nf=x.load==="not-found"||x.load==="nosystemd",[t,c]=nf?[x.load==="nosystemd"?"systemctl saknas":"Finns inte","d"]:(SVST[x.active]||[x.active,"d"]);
+  return`<div class="svc"><div><div class="sn">${esc(x.name)}</div><div class="su">${esc(x.unit)}${x.test?" · "+esc(x.test):""}</div></div><span class="pill s-${c}">${esc(t)}</span><div class="arow">${x.actions.map(a=>`<button class="btn sm" type="button" data-svc="${x.id}" data-sact="${a}"${nf?" disabled":""}>${ic("refresh")}${a==="reload"?"Läs om":"Starta om"}</button>`).join("")}</div></div>`}).join("")||'<p class="muted">Inga tjänster är inställda i SERVICES.</p>'}
+async function openSvc(){Menu.close(false);$("#svcl").innerHTML='<p class="muted">Läser status…</p>';$("#dSvc").showModal();svcLoad()}
+async function svcDo(id,a){const x=(PUBD.services||[]).find(v=>v.id===id)||SVC.find(v=>v.id===id)||{name:id},n=x.name;
+ const bs=$$(`[data-svc="${id}"]`);bs.forEach(b=>b.disabled=true);
+ try{const r=await sapi("/api/services/"+id+"/"+a,{},(a==="reload"?"Att läsa om ":"Att starta om ")+n+" kräver root-behörighet.");
+  if(r){if(r.active&&r.active!=="active")toast(n+" kör inte efter åtgärden ("+r.active+").","bad");else toast(a==="reload"?n+" lästes om.":n+" startades om.");
+   try{D.audit=(await api("/api/audit")).items;renderLog();tabs(scope().it)}catch(x){}}}
+ catch(e){if(!e.auth)toast(e.message,"bad")}
+ $$(`[data-svc="${id}"]`).forEach(b=>b.disabled=false);if($("#dSvc").open)svcLoad()}
+document.addEventListener("click",e=>{const b=e.target.closest("[data-svc]");if(b&&!b.disabled)svcDo(b.dataset.svc,b.dataset.sact)});
 const askFor=(i,o)=>ask(Object.assign({},o,{typeName:isCA(i)?i.cn:null}));
 async function go(u,b,msg,after){try{const r=await api(u,b);if(after)after(r);await load();if(msg)toast(typeof msg==="function"?msg(r):msg);return r}catch(e){if(!e.auth)toast(e.message,"bad");return null}}
 function copy(t,msg){(navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(()=>toast(msg||"Kopierat."),()=>toast("Kunde inte kopiera. Markera texten och kopiera manuellt.","bad"))}
@@ -2658,7 +2940,7 @@ function renderFiles(it){const rows=it.map(i=>{const[s,c]=st(i);return`<tr class
  $("#files").innerHTML=`<thead><tr><th>Namn</th><th>Typ</th><th>Status</th>${FCOLS.map(c=>`<th style="text-align:center">${c}</th>`).join("")}</tr></thead><tbody>${rows||'<tr><td colspan="9" class="muted">Inga filer här än.</td></tr>'}</tbody>`}
 function renderLog(){const g=$("#logf").value,rows=(D.audit||[]).filter(e=>!g||LOGG[g].includes(e.action));
  $("#logn").textContent=rows.length+" "+(rows.length===1?"händelse":"händelser");
- $("#aud").innerHTML=`<thead><tr><th>Tid</th><th>Händelse</th><th>Namn</th><th>Av</th><th>Detaljer</th></tr></thead><tbody>${rows.map(e=>{const c=e.action==="revoke"||e.action==="login_failed"||e.action==="acme_failed"||e.action==="acme_revoked"?"s-r":e.action==="acme_due"?"s-w":e.action==="acme_deleted"||e.action==="acme_cancel"?"s-d":LOGG.del.includes(e.action)||e.action==="logout"?"s-d":LOGG.auth.includes(e.action)?"s-p":"s-ok";const det=[e.method&&ML[e.method],e.on!==undefined&&(e.on?"på":"av"),e.error,e.ip&&"från "+e.ip,e.reason&&(RS[e.reason]||e.reason),e.cascade&&"via överordnad CA",e.via,e.issuer&&"utfärdare: "+e.issuer,e.days&&e.days+" dagar",e.format&&"format: "+e.format,e.replaced&&"ersatte befintlig"].filter(Boolean).join(", ");
+ $("#aud").innerHTML=`<thead><tr><th>Tid</th><th>Händelse</th><th>Namn</th><th>Av</th><th>Detaljer</th></tr></thead><tbody>${rows.map(e=>{const c=e.action==="revoke"||e.action==="login_failed"||e.action==="acme_failed"||e.action==="acme_revoked"||e.action==="service_test_failed"?"s-r":e.action==="acme_due"||e.action==="perm_pending"?"s-w":e.action==="acme_deleted"||e.action==="acme_cancel"?"s-d":LOGG.del.includes(e.action)||e.action==="logout"?"s-d":LOGG.auth.includes(e.action)?"s-p":"s-ok";const det=[e.method&&ML[e.method],e.on!==undefined&&(e.on?"på":"av"),e.error,e.ip&&"från "+e.ip,e.reason&&(RS[e.reason]||e.reason),e.cascade&&"via överordnad CA",e.via,e.issuer&&"utfärdare: "+e.issuer,e.days&&e.days+" dagar",e.format&&"format: "+e.format,e.replaced&&"ersatte befintlig",e.cert&&"cert "+e.cert,e.key&&"key "+e.key,e.active&&e.active,e.attempted&&e.attempted].filter(Boolean).join(", ");
   return`<tr><td class="when">${new Date(e.t).toLocaleString("sv-SE")}</td><td><span class="pill ${c}">${AL[e.action]||esc(e.action)}</span></td><td>${e.kind==="public"&&pitem(e.id)?`<button class="link" type="button" data-pgoto="${e.id}">${esc(e.cn)}</button>`:e.kind!=="public"&&e.id&&item(e.id)?`<button class="link" type="button" data-goto="${e.id}">${esc(e.cn)}</button>`:esc(e.cn||(e.action==="login_failed"?e.user:"")||"")}</td><td>${esc(e.by||"–")}</td><td class="muted">${esc(det)}</td></tr>`}).join("")||'<tr><td colspan="5" class="muted">Inga händelser än.</td></tr>'}</tbody>`}
 function tabs(it){const nf=it.reduce((a,i)=>a+i.files.length,0);
  const T={tree:["tree","Förtroendekedja",""],public:["globe","Publika certifikat",PUBD.items.length],files:["folder","Filer",nf],log:["log","Händelselogg",(D.audit||[]).length]};
@@ -2677,7 +2959,7 @@ function pick(id){if(sel!==id&&dtab==="txt"&&item(id)&&item(id).deleted)dtab="in
  if(isPhone())openSheet();else if(innerWidth<1180)$("#detail").scrollIntoView({block:"start",behavior:"smooth"})}
 
 /* ---------- public certificates (ACME) ---------- */
-let PUBD={items:[],providers:[],cloudflare:false,loopia:false,loopiaWait:1800,webroot:"",httpPort:80,autoRenew:true},psel=null,pflt="all",pq="",pdtab="info",ptimer=null,pprev=null,pdoms=[],pmeth="dns-manual",pautoTouched=false;
+let PUBD={items:[],providers:[],services:[],users:[],groups:[],permOk:false,cloudflare:false,loopia:false,loopiaWait:1800,webroot:"",httpPort:80,autoRenew:true},psel=null,pflt="all",pq="",pdtab="info",ptimer=null,pprev=null,pdoms=[],pmeth="dns-manual",pautoTouched=false;
 const ML={"dns-manual":"DNS manuellt","dns-cloudflare":"DNS via Cloudflare","dns-loopia":"DNS via Loopia","http-webroot":"HTTP via webroot","http-builtin":"HTTP på port 80"};
 const MDESC={"dns-manual":"Du lägger in en TXT-post själv. Fungerar för wildcard.","dns-cloudflare":"Automatiskt via Cloudflares API. Fungerar för wildcard.","dns-loopia":"Automatiskt via Loopias API. Fungerar för wildcard.","http-webroot":"Filer läggs i en mapp som din webbserver delar ut på port 80.","http-builtin":"Hanteraren svarar själv på port 80 under verifieringen."};
 const PBUSY=["ordering","validating","issuing"],PSTEP={ordering:"Beställer",validating:"Verifierar",issuing:"Utfärdar"};
@@ -2705,7 +2987,7 @@ function renderPTrees(){const it=PUBD.items,att=it.filter(m=>["w","r","x"].inclu
 function prow(m){const[s,c]=pst(m);let pct=0;
  if(m.notAfter&&!m.revoked){const tot=Math.max(1,(new Date(m.notAfter)-new Date(m.notBefore||m.created))/864e5);pct=Math.max(0,Math.min(100,left(m)/tot*100))}
  const meta=[m.providerName,ML[m.method],m.revoked?"återkallad "+fmt(m.revokedAt):m.notAfter?"till "+fmt(m.notAfter):""].filter(Boolean).map(esc).join(" · ");
- return `<div class="node" role="none"><div class="row k-pub s-${c}${psel===m.id?" sel":""}" role="treeitem" aria-selected="${psel===m.id}" tabindex="0" data-pid="${m.id}"><span class="g k-pub"></span><span class="rmain"><span class="rtop"><span class="cn">${esc(m.domains[0])}</span>${m.domains.length>1?`<span class="flag fe">+${m.domains.length-1}</span>`:""}${m.test?'<span class="flag">Test</span>':""}${m.autoRenew&&!m.revoked?'<span class="flag fe" title="Förnyas automatiskt">Auto</span>':""}</span><span class="meta">${meta}</span></span><span class="life">${pct>0?`<i style="width:${pct}%"></i>`:""}</span><span class="pill s-${c}">${s}</span><button class="more" type="button" data-pctx="${m.id}" aria-haspopup="menu" aria-label="Åtgärder för ${esc(m.domains[0])}">${ic("more")}</button></div></div>`}
+ return `<div class="node" role="none"><div class="row k-pub s-${c}${psel===m.id?" sel":""}" role="treeitem" aria-selected="${psel===m.id}" tabindex="0" data-pid="${m.id}"><span class="g k-pub"></span><span class="rmain"><span class="rtop"><span class="cn">${esc(m.domains[0])}</span>${m.domains.length>1?`<span class="flag fe">+${m.domains.length-1}</span>`:""}${m.test?'<span class="flag">Test</span>':""}${m.permPending?'<span class="flag fw">Rättigheter väntar</span>':""}${m.autoRenew&&!m.revoked?'<span class="flag fe" title="Förnyas automatiskt">Auto</span>':""}</span><span class="meta">${meta}</span></span><span class="life">${pct>0?`<i style="width:${pct}%"></i>`:""}</span><span class="pill s-${c}">${s}</span><button class="more" type="button" data-pctx="${m.id}" aria-haspopup="menu" aria-label="Åtgärder för ${esc(m.domains[0])}">${ic("more")}</button></div></div>`}
 function renderPub(){const it=PUBD.items,n=c=>it.filter(m=>pst(m)[1]===c).length,codes=["ok","w","p","r","x"];
  $("#pmeta").textContent=it.length?`${it.length} certifikat, ${it.filter(m=>m.autoRenew&&!m.revoked).length} förnyas automatiskt`:"Inga publika certifikat";
  $("#pbar").innerHTML=codes.filter(c=>n(c)).map(c=>`<button type="button" data-pf="${c}" style="flex-grow:${n(c)};background:${SCOL[c]}" title="${PSTAT[c]}: ${n(c)}" aria-label="Visa ${PSTAT[c].toLowerCase()}, ${n(c)} st"></button>`).join("");
@@ -2731,7 +3013,7 @@ function pfacts(m){const R=[],add=(k,v)=>R.push(`<dt>${k}</dt><dd>${v}</dd>`),li
  const PF={"cert.pem":"Certifikat (PEM)","chain.pem":"Certifikat med mellanliggande certifikat (fullchain)","key.pem":"Privat nyckel, okrypterad","bundle.p12":"PKCS#12 med nyckel och kedja"};
  if(m.files.length)h+=`<h3 class="sec">Filer</h3><div class="files">${m.files.map(f=>`<a class="fileln" href="/pubfiles/${m.id}/${f}" download>${ic(f==="bundle.p12"?"pkg":"file")}<span><b>${f}</b><span>${PF[f]}</span></span>${ic("download")}</a>`).join("")}</div>`;
  if(m.files.includes("key.pem")&&m.dir)h+=plinks(m);
- if((m.history||[]).length>1)h+=`<h3 class="sec">Historik</h3><div class="hist">${m.history.slice().reverse().map(x=>`<div>${fmt(x.t)} · giltigt till ${fmt(x.notAfter)} · <span class="mono">${esc(String(x.serial).slice(0,16))}…</span></div>`).join("")}</div>`;
+ if((m.history||[]).length>1)h+=`<h3 class="sec">Historik</h3><div class="hist">${m.history.slice().reverse().map(x=>`<div>${fmt(x.t)} · <span>giltigt till ${fmt(x.notAfter)}</span> · <span class="mono">${esc(String(x.serial).slice(0,16))}…</span></div>`).join("")}</div>`;
  return h}
 let plink=lsGet("ca-plink")||"nginx";
 function plinks(m){const D=m.dir.replace(/\/+$/,""),n=m.id,cp=(t,lbl)=>`<div class="txtw"><button class="btn icon sm ghost" type="button" data-copy="${esc(t)}" data-msg="Kopierat." aria-label="${lbl}" title="Kopiera">${ic("copy")}</button><pre class="ossl">${esc(t)}</pre></div>`;
@@ -2744,9 +3026,10 @@ function plinks(m){const D=m.dir.replace(/\/+$/,""),n=m.id,cp=(t,lbl)=>`<div cla
  h+=`<div class="lnk"><h3 class="sec">Symbolisk länk</h3><div class="segc" role="group" aria-label="Tjänst">${Object.keys(T).map(k=>`<button type="button" data-plink="${k}" aria-pressed="${k===plink}">${L[k]}</button>`).join("")}</div>`;
  for(const k in T){const [d,where,conf,rel]=T[k];
   h+=`<div data-plinkp="${k}"${k===plink?"":" hidden"}><h4>Skapa länkarna</h4>${cp(`sudo mkdir -p ${d}\nsudo ln -sfn ${D}/chain.pem ${d}/${n}.fullchain.pem\nsudo ln -sfn ${D}/key.pem ${d}/${n}.key.pem`,"Kopiera kommandona")}<h4>${where}</h4>${cp(conf(d),"Kopiera konfigurationen")}<h4>Efter varje förnyelse</h4>${cp(rel,"Kopiera kommandot")}`;
+  const sv=(PUBD.services||[]).find(v=>v.id===k);if(sv)h+=`<div class="svcb">${sv.actions.map(a=>`<button class="btn sm" type="button" data-svc="${k}" data-sact="${a}">${ic("refresh")}${a==="reload"?"Läs om "+sv.name:"Starta om "+sv.name}</button>`).join("")}</div>`;
   if(k==="freeradius"){h+=`<h4>Kontrollera att freerad kan läsa nyckeln</h4>${cp(`sudo -u freerad cat ${d}/${n}.key.pem > /dev/null && echo OK\nnamei -l ${D}/key.pem`,"Kopiera kommandona")}`;
    if(PUBD.pathBlock)h+=`<p class="note warn">Mappen ${PUBD.pathBlock} går inte att passera för andra användare, så freerad kommer inte åt filerna via länken. Ge mappen sökbehörighet (sudo chmod o+x ${PUBD.pathBlock}) eller flytta CA_DIR, till exempel till /opt/ca-manager/ca-data.</p>`}
-  if(k==="freeradius")h+=`<p class="note">${PUBD.keyGroup?"Nyckeln kan läsas av gruppen "+PUBD.keyGroup+". Användaren freerad måste vara medlem i den gruppen.":"Nyckeln kan bara läsas av användaren "+(PUBD.runUser||"som kör hanteraren")+". FreeRADIUS läser filerna som användaren freerad. Sätt PUBLIC_KEY_GROUP överst i filen, till exempel till ssl-cert, så att freerad får läsrätt."}</p>`;
+  if(k==="freeradius"){const kg=m.permWant&&m.permWant.key,kn=m.permNow&&m.permNow.key;h+=`<p class="note">${kn&&(kn.user==="freerad"||kn.group==="freerad")?"Nyckeln ägs av freerad, så FreeRADIUS kan läsa den.":kg&&kg.group?"Nyckeln har gruppen "+kg.group+". Användaren freerad måste vara medlem i den gruppen, annars ange freerad som ägare eller grupp under Åtgärder.":"Nyckeln kan bara läsas av ägaren "+(kn?kn.user:PUBD.runUser||"")+". FreeRADIUS läser filerna som användaren freerad. Ange freerad som ägare eller grupp för nyckeln under Åtgärder."}</p>`}
   h+=`</div>`}
  return h+`<p class="note">Filerna skrivs om på samma sökväg vid varje förnyelse, så länkarna pekar alltid på det aktuella certifikatet. Tjänsten behöver läsas om efter förnyelsen för att börja använda det.</p></div>`}
 function pstatusBox(m){
@@ -2766,6 +3049,11 @@ function pacts(m){const S=[],busy=PBUSY.includes(m.state)||m.state==="awaiting_d
  if(!m.revoked)S.push(`<div class="act"><h3>Automatisk förnyelse</h3><p>${m.method==="dns-manual"?"Går inte med manuell DNS-verifiering. Du får en markering när det är dags att förnya.":"Förnyas när utfärdaren föreslår det, annars när en tredjedel av giltighetstiden återstår."}</p><label class="chk" style="margin:0"><input type="checkbox" id="uauto"${m.autoRenew?" checked":""}${m.method==="dns-manual"?" disabled":""}><span>Förnya automatiskt</span></label></div>`);
  if(has&&m.files.includes("key.pem")){const hp=m.files.includes("bundle.p12");
   S.push(`<div class="act"><h3>PKCS#12</h3><p>${hp?"bundle.p12 finns. Skapa en ny för att byta lösenord eller format.":"Ingen bundle.p12 finns. Den innehåller nyckel, certifikat och hela kedjan."}</p><div class="arow"><input id="upw" type="password" placeholder="Lösenord" autocomplete="new-password" aria-label="Lösenord för PKCS#12"><select id="uleg" aria-label="Format"><option value="">Modern (AES-256)</option><option value="1">Legacy (3DES, SHA-1)</option></select><button class="btn" type="button" id="umk">${ic("pkg")}${hp?"Skapa om":"Skapa p12"}</button>${hp?`<button class="btn warn" type="button" id="udp12">${ic("trash")}Ta bort p12</button>`:""}</div></div>`)}
+ if(has&&PUBD.permOk){const w=m.permWant||{cert:{},key:{}},n=m.permNow||{},row=(k,t,f)=>{const x=w[k]||{},c=n[k];
+   return`<div class="permk"><h4>${t} <span class="muted" style="font-weight:400">${f}</span>${c?`<span class="now">${esc(c.user)}:${esc(c.group)} ${esc(c.mode)}</span>`:""}</h4><div class="permr"><div><label for="pu${k}">Ägare</label><input id="pu${k}" list="dlusers" value="${esc(x.user||"")}" placeholder="${esc(c?c.user:"oförändrad")}" autocomplete="off" spellcheck="false"></div><div><label for="pg${k}">Grupp</label><input id="pg${k}" list="dlgroups" value="${esc(x.group||"")}" placeholder="${esc(c?c.group:"oförändrad")}" autocomplete="off" spellcheck="false"></div><div><label for="pm${k}">Rättigheter</label><input id="pm${k}" value="${esc(x.mode||"")}" inputmode="numeric" maxlength="4" autocomplete="off"></div></div></div>`};
+  S.push(`<div class="act"><h3>Ägare och rättigheter</h3><p>Tillämpas direkt och igen efter varje förnyelse. Tomma fält för ägare och grupp lämnar dem oförändrade. Ändringar som kräver root frågar efter sudo-lösenord.</p>${m.permPending?`<div class="warnbox">${m.permError?esc(m.permError):"Rättigheterna är inte tillämpade, eftersom det kräver sudo. Tillämpa dem nu."}</div>`:""}${row("cert","Certifikat och kedja","cert.pem, chain.pem")}${row("key","Nyckel","key.pem, bundle.p12")}
+   <datalist id="dlusers">${(PUBD.users||[]).map(u=>`<option value="${esc(u)}">`).join("")}</datalist><datalist id="dlgroups">${(PUBD.groups||[]).map(g=>`<option value="${esc(g)}">`).join("")}</datalist>
+   ${n.managerCanRead===false?'<p class="note" style="margin:10px 0 0">Hanteraren kan inte läsa nyckeln med nuvarande inställning, så PKCS#12 kan inte skapas. Förnyelse fungerar ändå.</p>':""}<div class="arow" style="margin-top:12px"><button class="btn pri" type="button" id="uperm">Spara och tillämpa</button>${m.permPending?'<button class="btn" type="button" id="uapply">Tillämpa nu</button>':""}</div></div>`)}
  if(has&&!m.revoked)S.push(`<div class="act danger"><h3>Återkalla hos utfärdaren</h3><p>Går inte att ångra. Tjänster som använder certifikatet slutar fungera tills de får ett nytt.</p><div class="arow"><select id="ursn" aria-label="Orsak">${Object.keys(PRS).map(k=>`<option value="${k}">${PRS[k]}</option>`).join("")}</select><button class="btn danger" type="button" id="urev"${busy?" disabled":""}>${ic("ban")}Återkalla</button></div></div>`);
  S.push(`<div class="act danger"><h3>Ta bort</h3><p>Certifikat, nyckel och historik tas bort från hanteraren. Certifikatet återkallas inte hos utfärdaren.</p><div class="arow"><button class="btn danger" type="button" id="udel"${PBUSY.includes(m.state)?" disabled":""}>${ic("trash")}Ta bort</button></div></div>`);
  return S.join("")}
@@ -2774,7 +3062,7 @@ function pdetail(){const el=$("#pdetail"),m=pitem(psel);
  if(!m.files.includes("cert.pem")&&pdtab==="txt")pdtab="info";const[s,c]=pst(m);
  const T=[["info","Översikt"],["act","Åtgärder"]];if(m.files.includes("cert.pem"))T.push(["txt","openssl"]);
  el.innerHTML=`<div class="dbar"><button class="btn ghost" type="button" id="uback">${ic("chevl")}<span>Tillbaka</span></button><span class="dbt cn">${esc(m.domains[0])}</span><button class="btn icon ghost" type="button" id="umore2" aria-haspopup="menu" aria-expanded="false" aria-label="Fler åtgärder">${ic("more")}</button></div>
- <div class="dhead">${pseal(m)}<div class="dtitle"><div class="kline">Publikt certifikat · ${esc(m.providerName)}</div><h2>${esc(m.domains[0])}</h2><div class="pills"><span class="pill s-${c}">${s}</span>${m.domains.length>1?`<span class="flag fe">+${m.domains.length-1} domäner</span>`:""}${m.test?'<span class="flag">Test</span>':""}${m.autoRenew&&!m.revoked?'<span class="flag fe">Förnyas automatiskt</span>':""}</div></div><button class="btn icon ghost dmore" type="button" id="umore" aria-haspopup="menu" aria-expanded="false" aria-label="Fler åtgärder">${ic("more")}</button></div>
+ <div class="dhead">${pseal(m)}<div class="dtitle"><div class="kline">Publikt certifikat · ${esc(m.providerName)}</div><h2>${esc(m.domains[0])}</h2><div class="pills"><span class="pill s-${c}">${s}</span>${m.domains.length>1?`<span class="flag fe">+${m.domains.length-1} domäner</span>`:""}${m.test?'<span class="flag">Test</span>':""}${m.permPending?'<span class="flag fw">Rättigheter väntar</span>':""}${m.autoRenew&&!m.revoked?'<span class="flag fe">Förnyas automatiskt</span>':""}</div></div><button class="btn icon ghost dmore" type="button" id="umore" aria-haspopup="menu" aria-expanded="false" aria-label="Fler åtgärder">${ic("more")}</button></div>
  <div class="dtabs" role="tablist">${T.map(t=>`<button class="tab" type="button" role="tab" data-pdt="${t[0]}" aria-selected="${pdtab===t[0]}">${t[1]}</button>`).join("")}</div>
  <div class="dbody">${pdtab==="info"?pstatusBox(m)+pfacts(m):pdtab==="act"?pacts(m):`<div class="txtw"><button class="btn sm" type="button" id="ucptxt">${ic("copy")}Kopiera</button><pre class="ossl" id="utxt">Läser med openssl…</pre></div>`}</div>`;
  const ring=el.querySelector(".ring");if(ring)requestAnimationFrame(()=>requestAnimationFrame(()=>{ring.style.strokeDashoffset=ring.dataset.off}));
@@ -2790,6 +3078,11 @@ function pdetail(){const el=$("#pdetail"),m=pitem(psel);
   if(m.files.includes("bundle.p12")&&!await ask({title:"Ersätta bundle.p12?",body:"Den befintliga PKCS#12-filen för "+m.cn+" skrivs över.",ok:"Ersätt"}))return;
   pgo("p12",{id:m.id,p12pw:$("#upw").value,p12legacy:$("#uleg").value==="1"},"PKCS#12 skapad för "+m.cn+".")});
  B("#udp12",async()=>{if(await ask({title:"Ta bort bundle.p12?",body:"Certifikat och nyckel för "+m.cn+" finns kvar, och du kan skapa en ny p12 senare.",ok:"Ta bort",danger:true}))pgo("delp12",{id:m.id},"PKCS#12-filen togs bort.")});
+ B("#uperm",async()=>{const v=k=>({user:$("#pu"+k).value.trim(),group:$("#pg"+k).value.trim(),mode:$("#pm"+k).value.trim()}),body={id:m.id,cert:v("cert"),key:v("key")};
+  for(const k of ["cert","key"])if(!/^0?[0-7]{3}$/.test(body[k].mode)){toast("Rättigheterna ska anges som tre siffror 0–7, till exempel "+(k==="key"?"640":"644")+".","bad");$("#pm"+k).focus();return}
+  if(parseInt(body.key.mode,8)&4&&!await ask({title:"Göra nyckeln läsbar för alla?",body:"Med "+body.key.mode+" kan alla användare på datorn läsa den privata nyckeln för "+m.cn+".",ok:"Spara ändå",danger:true}))return;
+  const b=$("#uperm");b.disabled=true;try{const r=await sapi("/api/public/perm",body,"Att ändra ägare för filerna kräver root-behörighet.");await loadPub(true);if(r)toast("Rättigheterna för "+m.cn+" har tillämpats.")}catch(e){if(!e.auth)toast(e.message,"bad");await loadPub(true)}if($("#uperm"))$("#uperm").disabled=false});
+ B("#uapply",async()=>{try{const r=await sapi("/api/public/applyperm",{id:m.id},"Att ändra ägare för filerna kräver root-behörighet.");await loadPub(true);if(r)toast("Rättigheterna för "+m.cn+" har tillämpats.")}catch(e){if(!e.auth)toast(e.message,"bad")}});
  B("#urev",()=>doPRevoke(m,$("#ursn").value));B("#udel",()=>doPDelete(m));
  if(pdtab==="txt"){B("#ucptxt",()=>copy($("#utxt").textContent,"Utskriften kopierades."));
   api("/api/public/detail?id="+encodeURIComponent(m.id)).then(t=>{if(psel===m.id&&$("#utxt"))$("#utxt").textContent=t.text}).catch(e=>{if($("#utxt"))$("#utxt").textContent=e.message})}}
@@ -2983,7 +3276,7 @@ async function clearCsr(){const n=D.items.filter(i=>i.kind==="csr").length;if(!n
 /* ---------- command palette ---------- */
 const pal={items:[],act:0};
 function palItems(){const A=[["Nytt certifikat","plus",()=>openForm(),"N"],["Nytt träd (rot-CA)","shield",()=>openForm("root")],["Ny CSR","pen",()=>openCsr("new")],["Importera certifikat","upload",openImp],["Importera CSR","upload",()=>openCsr("imp")],["Matcha ihop träd","link",linkAll],
- ["Nytt publikt certifikat","globe",openPub],["Visa förtroendekedja","tree",()=>setView("tree")],["Visa publika certifikat","globe",()=>setView("public")],["Visa filer","folder",()=>setView("files")],["Visa händelselogg","log",()=>setView("log")],["Ladda ner händelselogg","download",dlLog],["Rensa alla väntande CSR","trash",clearCsr],
+ ["Nytt publikt certifikat","globe",openPub],["Visa förtroendekedja","tree",()=>setView("tree")],["Visa publika certifikat","globe",()=>setView("public")],["Visa filer","folder",()=>setView("files")],["Visa händelselogg","log",()=>setView("log")],["Ladda ner händelselogg","download",dlLog],["Tjänster: läs om eller starta om","refresh",openSvc],["Rensa alla väntande CSR","trash",clearCsr],
  ["Ljust tema","sun",()=>setTheme("light")],["Mörkt tema","moon",()=>setTheme("dark")],["Följ systemets tema","monitor",()=>setTheme("system")]].concat([["English","globe",()=>setLang("en",true)],["Svenska","globe",()=>setLang("sv",true)]]).concat(CFG.auth?[["Logga ut","logout",logout]]:[]).map(a=>({g:"Kommandon",label:a[0],icon:a[1],run:a[2],hint:a[3]}));
  const C=D.items.slice().sort((a,b)=>(!!a.deleted)-(!!b.deleted)||a.cn.localeCompare(b.cn,"sv")).map(i=>({g:"Certifikat",label:i.cn,icon:"shield",sub:KIND[i.kind]+" · "+st(i)[0],key:[i.sans.join(" "),i.serial,i.id].join(" "),run:()=>select(i.id)}))
   .concat(PUBD.items.map(m=>({g:"Certifikat",label:m.cn,icon:"globe",sub:"Publikt · "+pst(m)[0],key:[m.domains.join(" "),m.serial||"",m.providerName].join(" "),run:()=>{psel=m.id;setView("public");renderPub();openSheet()}})));
@@ -3004,7 +3297,7 @@ $("#dllogb").innerHTML=ic("download")+"Ladda ner logg";
 $$(".xbtn").forEach(b=>b.innerHTML=ic("x"));$$(".dz").forEach(z=>z.outerHTML=ic("file"));
 themeIcon();
 const newItems=()=>[{label:"Nytt certifikat",icon:"plus",hint:isPhone()||view==="public"?"":"N",run:()=>openForm()},{label:"Nytt träd (rot-CA)",icon:"shield",run:()=>openForm("root")},{label:"Nytt publikt certifikat",icon:"globe",hint:view==="public"&&!isPhone()?"N":"",run:openPub},{label:"Ny CSR",icon:"pen",run:()=>openCsr("new")},"-",{label:"Importera certifikat",icon:"upload",run:openImp},{label:"Importera CSR",icon:"upload",run:()=>openCsr("imp")}];
-const moreItems=()=>{const t=theme();return[{label:"Filer",icon:"folder",run:()=>setView("files")},{label:"Sök och kommandon",icon:"search",run:openPal},{label:"Matcha ihop träd",icon:"link",run:linkAll},{label:"Ladda ner händelselogg",icon:"download",run:dlLog},{label:"Rensa alla väntande CSR",icon:"trash",danger:true,disabled:!D.items.some(i=>i.kind==="csr"),run:clearCsr},
+const moreItems=()=>{const t=theme();return[{label:"Filer",icon:"folder",run:()=>setView("files")},{label:"Sök och kommandon",icon:"search",run:openPal},{label:"Matcha ihop träd",icon:"link",run:linkAll},{label:"Ladda ner händelselogg",icon:"download",run:dlLog},{label:"Tjänster",icon:"refresh",run:openSvc},{label:"Rensa alla väntande CSR",icon:"trash",danger:true,disabled:!D.items.some(i=>i.kind==="csr"),run:clearCsr},
  "-",{head:"Tema"},{label:"Ljust",checked:t==="light",run:()=>setTheme("light")},{label:"Mörkt",checked:t==="dark",run:()=>setTheme("dark")},{label:"Följ systemet",checked:t==="system",run:()=>setTheme("system")},
  "-",{head:"Språk"},{label:"English",checked:LANG==="en",run:()=>setLang("en",true)},{label:"Svenska",checked:LANG==="sv",run:()=>setLang("sv",true)}].concat(CFG.auth?["-",{head:"Inloggad som "+(CFG.user||"")},{label:"Logga ut",icon:"logout",run:logout}]:[])};
 menuBtn($("#mNew"),newItems);menuBtn($("#bNew"),newItems);menuBtn($("#bMore"),moreItems);
@@ -3017,7 +3310,7 @@ $("#tree").addEventListener("touchstart",e=>{const r=e.target.closest(".row");lp
 $("#tree").addEventListener("touchmove",e=>{if(lpXY&&Math.hypot(e.touches[0].clientX-lpXY[0],e.touches[0].clientY-lpXY[1])>10)clearTimeout(lpT)},{passive:true});
 $("#tree").addEventListener("touchend",e=>{clearTimeout(lpT);if(lpFired){e.preventDefault();lpFired=false}});
 $("#tree").addEventListener("touchcancel",()=>clearTimeout(lpT));
-menuBtn($("#mTools"),()=>[{label:"Matcha ihop träd",icon:"link",run:linkAll},{label:"Ladda ner händelselogg",icon:"download",run:dlLog},{label:"Sök och kommandon",icon:"search",hint:kbdK,run:openPal},"-",{label:"Rensa alla väntande CSR",icon:"trash",danger:true,disabled:!D.items.some(i=>i.kind==="csr"),run:clearCsr}]);
+menuBtn($("#mTools"),()=>[{label:"Tjänster",icon:"refresh",run:openSvc},"-",{label:"Matcha ihop träd",icon:"link",run:linkAll},{label:"Ladda ner händelselogg",icon:"download",run:dlLog},{label:"Sök och kommandon",icon:"search",hint:kbdK,run:openPal},"-",{label:"Rensa alla väntande CSR",icon:"trash",danger:true,disabled:!D.items.some(i=>i.kind==="csr"),run:clearCsr}]);
 menuBtn($("#mTheme"),()=>{const t=theme();return[{head:"Tema"},{label:"Ljust",checked:t==="light",run:()=>setTheme("light")},{label:"Mörkt",checked:t==="dark",run:()=>setTheme("dark")},{label:"Följ systemet",checked:t==="system",run:()=>setTheme("system")}]});
 $("#cmdk").onclick=openPal;
 $("#seg").innerHTML=["root","sub","server","client"].map(k=>`<button type="button" class="kc k-${k}" data-k="${k}" aria-pressed="false"><span class="g k-${k}"></span><b>${KIND[k]}</b><span class="d">${KDESC[k]}</span></button>`).join("");
@@ -3124,7 +3417,7 @@ if __name__ == "__main__":
         sys.exit("Set ADMIN_PASSWORD at the top of the file before the manager listens on anything other than 127.0.0.1.")
     migrate()
     pub_recover()
-    for _pid in os.listdir(PUB): pub_perms(os.path.join(PUB, _pid))
+    for _pid in os.listdir(PUB): pub_perms_bg(os.path.join(PUB, _pid))
     threading.Thread(target=renew_loop, daemon=True).start()
     shown = f"[{LISTEN_HOST}]" if ":" in LISTEN_HOST else LISTEN_HOST
     print(f"CA manager running on http://{shown}:{LISTEN_PORT}  (data in {BASE}, Ctrl+C to quit)")
