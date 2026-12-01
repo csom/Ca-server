@@ -47,6 +47,8 @@ ACME_CHECK_HOURS = 6                   # how often the background renewal check 
 ACME_WEBROOT     = ""                  # default folder for HTTP-01 via webroot, e.g. "/var/www/html"
 ACME_HTTP_HOST   = "0.0.0.0"           # built-in HTTP-01 responder; it only listens while a challenge is pending
 ACME_HTTP_PORT   = 80                  # must be reachable from the internet on every domain (needs root or CAP_NET_BIND_SERVICE)
+ACME_HTTP_STOP_SERVICES = []           # services from SERVICES to pause while the built-in responder needs the port, e.g. ["nginx"].
+                                       # Default for new certificates; can be changed per certificate. Also used at automatic renewal.
 CLOUDFLARE_API_TOKEN = ""              # API token with Zone → DNS → Edit, for DNS-01 via Cloudflare
 ACME_DNS_RESOLVERS   = ["1.1.1.1", "8.8.8.8"]   # used to check that TXT records are visible before validation
 ACME_DNS_TIMEOUT     = 300             # max seconds to wait for Cloudflare TXT records to become visible
@@ -101,6 +103,8 @@ def _check_settings():
     for k, v in (("PUBLIC_CERT_MODE", PUBLIC_CERT_MODE), ("PUBLIC_KEY_MODE", PUBLIC_KEY_MODE)):
         if not isinstance(v, int) or not 0 <= v <= 0o777: errs.append(f"{k} must be an octal number such as 0o644")
         elif v & 0o002: errs.append(f"{k} must not be writable by everyone")
+    if not isinstance(ACME_HTTP_STOP_SERVICES, (list, tuple)) or any(x not in (SERVICES if isinstance(SERVICES, dict) else {}) for x in ACME_HTTP_STOP_SERVICES):
+        errs.append("ACME_HTTP_STOP_SERVICES must be a list of ids from SERVICES, e.g. [\"nginx\"]")
     if not isinstance(SERVICES, dict): errs.append("SERVICES must be a dict")
     else:
         for k, v in SERVICES.items():
@@ -832,11 +836,82 @@ def h01_add(tok, ka):
 
 
 def h01_remove(tok):
+    srv = None
     with H01LOCK:
         H01["tokens"].pop(tok, None)
         if not H01["tokens"] and H01["srv"]:
             srv, H01["srv"] = H01["srv"], None
-            threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()), daemon=True).start()
+    if srv: srv.shutdown(); srv.server_close()   # free the port before paused services start again
+
+
+# ── pausing web servers while the built-in responder needs the port ──
+SVC_HOLD, SVC_LOCK, JOB_PW = {}, threading.Lock(), {}   # JOB_PW: sudo password for a running order, in memory only
+
+
+def stop_list(m):
+    if m.get("method") != "http-builtin": return []
+    return [x for x in (m.get("stopSvc") or []) if x in SERVICES]
+
+
+def svc_precheck(sids, pw=None):
+    """Make sure the services can be stopped and started again, before anything is changed."""
+    for sid in sids:
+        unit = SERVICES[sid]["unit"]
+        for act in ("stop", "start"): run_priv(["systemctl", act, unit], pw, only_check=True)
+
+
+def _svc_active(sid):
+    try:
+        return next(x for x in svc_list() if x["id"] == sid)["active"] in ("active", "reloading", "activating")
+    except StopIteration:
+        return False
+
+
+def svc_hold(pid, m):
+    """Stop the chosen services (only those running) and remember them in the certificate, so a crash can't leave them stopped."""
+    held, pw = [], JOB_PW.get(pid)
+    for sid in stop_list(m):
+        with SVC_LOCK:
+            if sid in SVC_HOLD:
+                SVC_HOLD[sid]["n"] += 1; held.append(sid); continue
+            if not _svc_active(sid): continue
+            try:
+                run_priv(["systemctl", "stop", SERVICES[sid]["unit"]], pw)
+            except NeedSudo:
+                raise AcmeError(f"{SERVICES[sid].get('name', sid)} kunde inte pausas: sudo kräver lösenord. Förnya från panelen eller kör hanteraren som root")
+            except ValueError as e:
+                raise AcmeError(f"{SERVICES[sid].get('name', sid)} kunde inte pausas: {e}")
+            SVC_HOLD[sid] = {"n": 1, "pw": pw}; held.append(sid)
+        audit("service_stop", {"id": sid, "cn": SERVICES[sid].get("name", sid), "kind": "service"}, cert=", ".join(m["domains"][:2]))
+        m["stoppedSvc"] = held; psave(m)
+    m["stoppedSvc"] = held; psave(m)
+
+
+def svc_release(pid, sids):
+    """Start paused services again once no running order needs the port. Unknown holds (after a restart) are started directly."""
+    pw = JOB_PW.pop(pid, None)
+    errs = []
+    for sid in sids:
+        if sid not in SERVICES: continue
+        with SVC_LOCK:
+            h = SVC_HOLD.get(sid)
+            if h:
+                h["n"] -= 1
+                if h["n"] > 0: continue
+                del SVC_HOLD[sid]; pw = pw or h.get("pw")
+            name = SERVICES[sid].get("name", sid)
+            for attempt in (1, 2):
+                try:
+                    run_priv(["systemctl", "start", SERVICES[sid]["unit"]], pw); err = ""; break
+                except (NeedSudo, ValueError) as e:
+                    err = str(e) or "sudo kräver lösenord"; time.sleep(2)
+        if err:
+            errs.append(f"{name} kunde inte startas igen: {err}")
+            audit("service_start_failed", {"id": sid, "cn": name, "kind": "service"}, error=err[:300])
+            sys.stderr.write(f"Could not start {name} again after HTTP-01 validation: {err}\n")
+        else:
+            audit("service_start", {"id": sid, "cn": name, "kind": "service"}, active="active" if _svc_active(sid) else "inactive")
+    return errs
 
 
 def webroot_dir(root):
@@ -1046,14 +1121,18 @@ def is_root():
     return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
-def run_priv(cmd, pw=None, check=True):
+def run_priv(cmd, pw=None, check=True, only_check=False):
     """Run a command as root: directly if we are root, otherwise through sudo.
     Without a password, sudo -n is tried (works with a NOPASSWD rule); NeedSudo is raised if it asks for one.
-    The password is only passed to sudo on stdin and never stored or logged."""
+    only_check=True asks sudo whether the command is allowed (sudo -l) without running it.
+    The password is only passed to sudo on stdin and never written to disk or logged."""
     env = dict(os.environ, LC_ALL="C", LANG="C")
-    if is_root(): full, inp = list(cmd), None
-    elif pw: full, inp = ["sudo", "-S", "-k", "-p", "", "--"] + list(cmd), pw + "\n"
-    else: full, inp = ["sudo", "-n", "--"] + list(cmd), None
+    lst = ["-l"] if only_check else []
+    if is_root():
+        if only_check: return subprocess.CompletedProcess(cmd, 0, "", "")
+        full, inp = list(cmd), None
+    elif pw: full, inp = ["sudo", "-S", "-k", "-p", ""] + lst + ["--"] + list(cmd), pw + "\n"
+    else: full, inp = ["sudo", "-n"] + lst + ["--"] + list(cmd), None
     try:
         r = subprocess.run(full, input=inp, capture_output=True, text=True, timeout=SUDO_TIMEOUT, env=env)
     except FileNotFoundError:
@@ -1345,6 +1424,19 @@ def renew_at(m):
 # ── order flow ──
 
 def _cleanup(m):
+    try: _cleanup_chall(m)
+    finally:
+        try: held = pmeta(m["id"]).get("stoppedSvc") or []
+        except (OSError, ValueError): held = m.get("stoppedSvc") or []
+        if held or m["id"] in JOB_PW:
+            errs = svc_release(m["id"], held)
+            m["stoppedSvc"] = []
+            try: pupdate(m["id"], stoppedSvc=[], svcError="; ".join(errs))
+            except (OSError, ValueError): pass
+            m["svcError"] = "; ".join(errs)
+
+
+def _cleanup_chall(m):
     for a in (m.get("order") or {}).get("auths", []):
         try:
             if a["type"] == "http-01":
@@ -1382,17 +1474,18 @@ def pub_begin(pid):
         renew = bool(m.get("notAfter"))
         m.update(state="ordering", lastError="", startedAt=now()); m.pop("order", None); psave(m)
         try:
-            for attempt in (1, 2):
+            new_acc = no_rep = False   # each problem gets one retry: a lost account, and an ARI hint the CA doesn't know
+            while True:
                 ac = _session(m)
                 payload = {"identifiers": [{"type": "dns", "value": d} for d in m["domains"]]}
                 if m.get("profile"): payload["profile"] = m["profile"]
-                if renew and ac.dir.get("renewalInfo") and ari_certid(m) and not m.get("revoked"): payload["replaces"] = ari_certid(m)
+                if renew and not no_rep and ac.dir.get("renewalInfo") and ari_certid(m) and not m.get("revoked"): payload["replaces"] = ari_certid(m)
                 try:
                     order, h = ac.post(ac.dir["newOrder"], payload)
                     break
                 except AcmeError as e:
-                    if e.typ.endswith(":accountDoesNotExist") and attempt == 1: ac.forget_account(); continue
-                    if "replaces" in payload and attempt == 1: m["serial"] = ""; continue   # retry without ARI hint
+                    if e.typ.endswith(":accountDoesNotExist") and not new_acc: new_acc = True; ac.forget_account(); continue
+                    if "replaces" in payload: no_rep = True; continue   # retry without the ARI hint
                     raise
             auths, typ = [], ("dns-01" if m["method"].startswith("dns") else "http-01")
             for au in order["authorizations"]:
@@ -1417,6 +1510,7 @@ def pub_begin(pid):
             if m["method"] == "http-webroot":
                 for a in pend: webroot_put(m.get("webroot"), a["token"], a["keyauth"])
             elif m["method"] == "http-builtin":
+                if pend: svc_hold(pid, m)
                 for a in pend: h01_add(a["token"], a["keyauth"])
             elif m["method"] in ("dns-cloudflare", "dns-loopia"):
                 lp = m["method"] == "dns-loopia"
@@ -1512,7 +1606,7 @@ def _validate_issue(pid, ac):
     m = pmeta(pid)
     renewed = bool(m.get("notAfter"))
     hist = (m.get("history") or [])[-19:] + [{"t": now(), "serial": info["serial"], "notAfter": info["notAfter"]}]
-    m.update(info, state="", lastError="", issuedAt=now(), history=hist, revoked=False, renewDue=False, ariAt="")
+    m.update(info, state="", lastError="", issuedAt=now(), history=hist, revoked=False, renewDue=False, renewBlock="", ariAt="")
     m.pop("order", None)
     psave(m)
     pub_audit("acme_renewed" if renewed else "acme_issued", m, issuer=info["issuerCN"])
@@ -1549,6 +1643,11 @@ def pub_new(d):
         webroot = (d.get("webroot") or ACME_WEBROOT or "").strip(); webroot_dir(webroot)
     if method == "dns-cloudflare" and not CLOUDFLARE_API_TOKEN: raise ValueError("CLOUDFLARE_API_TOKEN saknas överst i filen")
     if method == "dns-loopia" and not (LOOPIA_API_USER and LOOPIA_API_PASSWORD): raise ValueError("LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen")
+    stop = []
+    if method == "http-builtin":
+        stop = d.get("stopSvc") if isinstance(d.get("stopSvc"), list) else list(ACME_HTTP_STOP_SERVICES)
+        if any(x not in SERVICES for x in stop): raise ValueError("Okänd tjänst")
+        svc_precheck(stop, d.get("sudo") or None)
     acc = os.path.join(ACC, provider, "account.json")
     if not d.get("agree") and not os.path.exists(acc): raise ValueError("Godkänn utfärdarens villkor för att skapa ett ACME-konto")
     base = ("wildcard-" if domains[0].startswith("*.") else "") + re.sub(r"[^a-z0-9]+", "-", domains[0]).strip("-")
@@ -1558,8 +1657,9 @@ def pub_new(d):
     os.makedirs(os.path.join(PUB, pid))
     m = {"id": pid, "domains": domains, "provider": provider, "providerName": p["name"], "test": bool(p.get("test")),
          "method": method, "webroot": webroot, "alg": alg, "profile": profile, "agree": bool(d.get("agree")),
-         "autoRenew": bool(d.get("autoRenew", True)) and method != "dns-manual", "created": now(), "state": ""}
+         "autoRenew": bool(d.get("autoRenew", True)) and method != "dns-manual", "created": now(), "state": "", "stopSvc": stop}
     psave(m)
+    if stop and d.get("sudo") and not is_root(): JOB_PW[pid] = d["sudo"]
     pub_start(pid, pub_begin)
     return pid
 
@@ -1583,6 +1683,9 @@ def pub_act(a, pid, d):
     if a == "checkdns": return pub_check_dns(pid)
     if a == "renew":
         if m.get("state") in BUSY or m.get("state") == "awaiting_dns": raise ValueError("Certifikatet bearbetas redan")
+        if stop_list(m):
+            svc_precheck(stop_list(m), d.get("sudo") or None)
+            if d.get("sudo") and not is_root(): JOB_PW[pid] = d["sudo"]
         pub_audit("acme_renew_start", m)
         pub_start(pid, pub_begin); return {}
     if a == "cancel":
@@ -1590,6 +1693,12 @@ def pub_act(a, pid, d):
         _cleanup(m)
         m.update(state="cancelled" if not m.get("notAfter") else "", lastError=""); m.pop("order", None); psave(m)
         pub_audit("acme_cancel", m); return {}
+    if a == "stopsvc":
+        if m["method"] != "http-builtin": raise ValueError("Gäller bara HTTP-verifiering med den inbyggda svararen")
+        stop = d.get("stop") if isinstance(d.get("stop"), list) else []
+        if any(x not in SERVICES for x in stop): raise ValueError("Okänd tjänst")
+        pupdate(pid, stopSvc=stop, renewBlock="")
+        pub_audit("acme_stopsvc", m, services=", ".join(SERVICES[x].get("name", x) for x in stop) or "-"); return {}
     if a == "autorenew":
         if m["method"] == "dns-manual" and d.get("on"): raise ValueError("Manuell DNS-verifiering kan inte förnyas automatiskt")
         pupdate(pid, autoRenew=bool(d.get("on"))); pub_audit("acme_autorenew", m, on=bool(d.get("on"))); return {}
@@ -1660,6 +1769,14 @@ def renew_check():
         if ACME_AUTO_RENEW and m.get("autoRenew") and m["method"] != "dns-manual":
             if m.get("state") == "failed" and m.get("failedAt") and (datetime.now(timezone.utc) - datetime.fromisoformat(m["failedAt"])).total_seconds() < 6 * 3600:
                 continue   # back off for a while after a failed renewal
+            if stop_list(m):
+                try:
+                    svc_precheck(stop_list(m))
+                except (NeedSudo, ValueError) as e:
+                    if not m.get("renewDue"):
+                        why = str(e) or "sudo kräver lösenord"
+                        pupdate(pid, renewDue=True, renewBlock=why); pub_audit("acme_due", m, error=f"Kan inte pausa tjänster automatiskt: {why}")
+                    continue
             pub_begin(pid)
         elif not m.get("renewDue"):
             pupdate(pid, renewDue=True); pub_audit("acme_due", m)
@@ -1670,6 +1787,8 @@ def pub_recover():
     for m in pub_items():
         if m.get("state") in BUSY:
             _fail(m["id"], AcmeError("Avbröts när servern startades om. Försök igen"))
+        elif m.get("stoppedSvc"):
+            _cleanup(m)
 
 
 def renew_loop():
@@ -1749,6 +1868,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     "runUser": run_user(), "keyGroup": PUBLIC_KEY_GROUP, "pathBlock": path_block(),
                     "root": is_root(), "permOk": hasattr(os, "chown"), "users": sys_names("users"), "groups": sys_names("groups"),
                     "services": [{"id": k, "name": v.get("name", k), "actions": v.get("actions") or ["restart"]} for k, v in SERVICES.items()],
+                    "stopDefault": list(ACME_HTTP_STOP_SERVICES),
                     "webroot": ACME_WEBROOT, "httpPort": ACME_HTTP_PORT, "email": ACME_EMAIL, "autoRenew": ACME_AUTO_RENEW,
                     "providers": [{"id": k, "name": v["name"], "test": bool(v.get("test")), "eab": bool(v.get("eab")), "available": bool(v["url"]),
                                    "eabOk": all((ACME_EAB.get(k) or {}).get(x) for x in ("kid", "hmac_key"))} for k, v in ACME_PROVIDERS.items()]})
@@ -1820,7 +1940,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if self.path == "/api/public/order": return self.out(200, {"id": pub_new(d)})
             sm = re.fullmatch(r"/api/services/([a-z0-9-]+)/(reload|restart)", self.path)
             if sm: return self.out(200, svc_action(sm[1], sm[2], d.get("sudo") or None))
-            pm = re.fullmatch(r"/api/public/(continue|checkdns|renew|cancel|autorenew|revoke|delete|p12|delp12|perm|applyperm)", self.path)
+            pm = re.fullmatch(r"/api/public/(continue|checkdns|renew|cancel|autorenew|revoke|delete|p12|delp12|perm|applyperm|stopsvc)", self.path)
             if pm: return self.out(200, pub_act(pm[1], d.get("id", ""), d) or {"ok": True})
             if self.path in ("/api/delete", "/api/revoke", "/api/purge", "/api/crl", "/api/delcrl", "/api/p12", "/api/delp12"):
                 cid = d.get("id", "")
@@ -2042,6 +2162,7 @@ h3.sec{font-size:13.5px;font-weight:650;margin:22px 0 8px}
 .act.danger{border:1px solid color-mix(in srgb,var(--bad) 32%,var(--line));background:var(--bad-soft);border-radius:var(--r-m);padding:14px;margin-top:6px}
 .act.danger+.act.danger{margin-top:10px}
 .act .chk{margin:0}
+.stopc{display:flex;flex-wrap:wrap;gap:4px 18px}.stopc .chk{margin:4px 0 0}
 .txtw{position:relative}
 .txtw .btn{position:absolute;top:8px;right:8px}
 pre.ossl{margin:0;background:var(--sunken);border:1px solid var(--line);border-radius:var(--r-s);padding:12px;font:12px/1.45 ui-monospace,Menlo,monospace;max-height:62vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -2426,6 +2547,7 @@ td.fm{display:none}
    <div class="f full"><span class="lbl">Verifiering av domänerna</span><div class="kinds m5" id="pmeth" role="group" aria-label="Verifiering"></div></div>
    <div class="f full" id="pwebW"><label for="pweb">Webroot</label><input id="pweb" placeholder="/var/www/html" autocomplete="off" spellcheck="false"><p class="hint">Mappen som webbservern delar ut som http://domän/ på port 80. Hanteraren behöver skrivrätt i .well-known/acme-challenge.</p></div>
    <div class="f full"><p class="hint" id="pportH" style="margin:0"></p></div>
+   <div class="f full" id="pstopW"><span class="lbl">Pausa under verifieringen</span><div class="stopc" id="pstop"></div><p class="hint" id="pstopH"></p></div>
    <div class="f"><label for="palg">Nyckel</label><select id="palg"><option>P-256</option><option>P-384</option><option>RSA-2048</option><option>RSA-3072</option></select></div>
    <div class="f" id="pprofW"><label for="pprof">Profil</label><select id="pprof"></select></div>
    <div class="f full"><label class="chk" style="margin:0"><input type="checkbox" id="pauto"><span>Förnya automatiskt<em id="pautoH"></em></span></label></div>
@@ -2512,8 +2634,8 @@ const KDESC={root:"Självsignerad toppnivå i ett nytt träd.",sub:"Utfärdar un
 let DAYS={root:3650,sub:1825,server:397,client:365};
 let CFG={auth:false,loggedIn:true,user:null,defaults:{org:"",cc:"SE",rootAlg:"P-384",alg:"P-256",days:DAYS,crlDays:90}};
 const RS={unspecified:"Ospecificerad",keyCompromise:"Nyckel komprometterad",superseded:"Ersatt av nytt certifikat",cessationOfOperation:"Används inte längre",affiliationChanged:"Tillhörighet ändrad"};
-const AL={acme_order:"Publik beställning",acme_issued:"Publikt utfärdat",acme_renewed:"Publikt förnyat",acme_renew_start:"Förnyelse startad",acme_failed:"Beställning misslyckades",acme_revoked:"Återkallat hos utfärdaren",acme_deleted:"Publikt borttaget",acme_cancel:"Beställning avbruten",acme_autorenew:"Automatisk förnyelse ändrad",acme_due:"Behöver förnyas",perm:"Rättigheter ändrade",perm_applied:"Rättigheter tillämpade",perm_pending:"Rättigheter väntar på sudo",service_reload:"Tjänst omläst",service_restart:"Tjänst omstartad",service_test_failed:"Konfigurationstest misslyckades",login:"Inloggning",login_failed:"Misslyckad inloggning",logout:"Utloggning",issue:"Utfärdat",import:"Importerat",csr_new:"CSR skapad",csr_import:"CSR importerad",sign:"CSR signerad",revoke:"Återkallat",delete:"Raderat",purge:"Rensat från listan",csr_delete:"CSR raderad",delcrl:"CRL borttagen",p12:"PKCS#12 skapad",delp12:"PKCS#12 borttagen",crl:"CRL förnyad"};
-const LOGG={new:["issue","import","csr_new","csr_import","sign"],rev:["revoke"],del:["delete","purge","csr_delete","delp12","delcrl"],crl:["crl","delcrl"],p12:["p12","delp12"],auth:["login","login_failed","logout"],pub:["acme_order","acme_issued","acme_renewed","acme_renew_start","acme_failed","acme_revoked","acme_deleted","acme_cancel","acme_autorenew","acme_due","perm","perm_applied","perm_pending"],svc:["service_reload","service_restart","service_test_failed"]};
+const AL={acme_order:"Publik beställning",acme_issued:"Publikt utfärdat",acme_renewed:"Publikt förnyat",acme_renew_start:"Förnyelse startad",acme_failed:"Beställning misslyckades",acme_revoked:"Återkallat hos utfärdaren",acme_deleted:"Publikt borttaget",acme_cancel:"Beställning avbruten",acme_autorenew:"Automatisk förnyelse ändrad",acme_due:"Behöver förnyas",perm:"Rättigheter ändrade",perm_applied:"Rättigheter tillämpade",perm_pending:"Rättigheter väntar på sudo",service_reload:"Tjänst omläst",service_restart:"Tjänst omstartad",service_test_failed:"Konfigurationstest misslyckades",service_stop:"Tjänst pausad",service_start:"Tjänst startad igen",service_start_failed:"Tjänst kunde inte startas",acme_stopsvc:"Pausade tjänster ändrade",login:"Inloggning",login_failed:"Misslyckad inloggning",logout:"Utloggning",issue:"Utfärdat",import:"Importerat",csr_new:"CSR skapad",csr_import:"CSR importerad",sign:"CSR signerad",revoke:"Återkallat",delete:"Raderat",purge:"Rensat från listan",csr_delete:"CSR raderad",delcrl:"CRL borttagen",p12:"PKCS#12 skapad",delp12:"PKCS#12 borttagen",crl:"CRL förnyad"};
+const LOGG={new:["issue","import","csr_new","csr_import","sign"],rev:["revoke"],del:["delete","purge","csr_delete","delp12","delcrl"],crl:["crl","delcrl"],p12:["p12","delp12"],auth:["login","login_failed","logout"],pub:["acme_order","acme_issued","acme_renewed","acme_renew_start","acme_failed","acme_revoked","acme_deleted","acme_cancel","acme_autorenew","acme_due","perm","perm_applied","perm_pending","acme_stopsvc"],svc:["service_reload","service_restart","service_test_failed","service_stop","service_start","service_start_failed"]};
 const STAT={ok:"Giltiga",w:"Går ut snart",x:"Utgångna",r:"Återkallade",p:"Väntande CSR",d:"Raderade"};
 const SCOL={ok:"var(--ok)",w:"var(--warn)",x:"var(--exp)",r:"var(--bad)",p:"var(--csr)",d:"var(--gone)"};
 const FCOLS=["cert.pem","key.pem","req.csr","chain.pem","bundle.p12","crl.pem"];
@@ -2660,7 +2782,7 @@ const TR={
 "Domännamn":"Domain names","t.ex. radius.example.se. Tryck Enter":"e.g. radius.example.com. Press Enter","Första namnet blir certifikatets namn. Wildcard, t.ex. *.example.se, kräver DNS-verifiering.":"The first name becomes the certificate name. A wildcard, e.g. *.example.com, requires DNS validation.",
 "Verifiering av domänerna":"Domain validation","Verifiering":"Validation","Webroot":"Webroot","Mappen som webbservern delar ut som http://domän/ på port 80. Hanteraren behöver skrivrätt i .well-known/acme-challenge.":"The folder the web server serves as http://domain/ on port 80. The manager needs write access to .well-known/acme-challenge.",
 "Standard":"Default","Förnya automatiskt":"Renew automatically","Jag godkänner utfärdarens villkor":"I accept the CA's terms","Läs villkoren":"Read the terms","Beställ certifikat":"Order certificate","Beställer…":"Ordering…",
-"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","DNS via Loopia":"DNS via Loopia","Sudo-lösenord krävs":"Sudo password required","Lösenordet skickas bara till sudo för den här åtgärden och sparas inte.":"The password is only passed to sudo for this action and is not stored.","Fortsätt":"Continue","Tjänster":"Services","Läs om eller starta om tjänster som använder certifikaten. Konfigurationen testas först, och tjänsten lämnas orörd om testet misslyckas.":"Reload or restart services that use the certificates. The configuration is tested first, and the service is left untouched if the test fails.","Aktiv":"Active","Stoppad":"Stopped","Fel":"Failed","Startar":"Starting","Läser om":"Reloading","Stoppas":"Stopping","systemctl saknas":"systemctl missing","Finns inte":"Not installed","Läs om":"Reload","Starta om":"Restart","Inga tjänster är inställda i SERVICES.":"No services are configured in SERVICES.","Läser status…":"Reading status…","Rättigheter väntar":"Permissions pending","Ägare och rättigheter":"Owner and permissions","Tillämpas direkt och igen efter varje förnyelse. Tomma fält för ägare och grupp lämnar dem oförändrade. Ändringar som kräver root frågar efter sudo-lösenord.":"Applied right away and again after every renewal. Empty owner and group fields leave them unchanged. Changes that need root ask for the sudo password.","Rättigheterna är inte tillämpade, eftersom det kräver sudo. Tillämpa dem nu.":"The permissions have not been applied because that requires sudo. Apply them now.","Certifikat och kedja":"Certificate and chain","Ägare":"Owner","Grupp":"Group","Rättigheter":"Permissions","oförändrad":"unchanged","Hanteraren kan inte läsa nyckeln med nuvarande inställning, så PKCS#12 kan inte skapas. Förnyelse fungerar ändå.":"The manager can't read the key with the current setting, so PKCS#12 can't be created. Renewal still works.","Spara och tillämpa":"Save and apply","Tillämpa nu":"Apply now","Göra nyckeln läsbar för alla?":"Make the key readable by everyone?","Spara ändå":"Save anyway","Att ändra ägare för filerna kräver root-behörighet.":"Changing the owner of the files requires root privileges.","Tjänster: läs om eller starta om":"Services: reload or restart","Nyckeln ägs av freerad, så FreeRADIUS kan läsa den.":"The key is owned by freerad, so FreeRADIUS can read it.","Fel sudo-lösenord":"Wrong sudo password","Hanteraren kan inte läsa nyckeln med nuvarande ägare och rättigheter, så PKCS#12 kan inte skapas":"The manager can't read the key with the current owner and permissions, so PKCS#12 can't be created","sudo är inte installerat. Kör hanteraren som root eller installera sudo.":"sudo is not installed. Run the manager as root or install sudo.","Okänd tjänst":"Unknown service","Åtgärden finns inte för den här tjänsten":"That action isn't available for this service","systemctl finns inte på den här datorn":"systemctl is not available on this computer","Filerna får inte vara skrivbara för alla":"The files must not be writable by everyone","Ogiltiga rättigheter":"Invalid permissions","Rättigheter ändrade":"Permissions changed","Rättigheter tillämpade":"Permissions applied","Rättigheter väntar på sudo":"Permissions waiting for sudo","Tjänst omläst":"Service reloaded","Tjänst omstartad":"Service restarted","Konfigurationstest misslyckades":"Configuration test failed","sudo krävs":"sudo required","Sökvägar på servern":"Paths on the server","Mapp":"Folder","Nyckel":"Key","Certifikat":"Certificate","Symbolisk länk":"Symbolic link","Tjänst":"Service","Skapa länkarna":"Create the links","I server-blocket":"In the server block","I VirtualHost-blocket":"In the VirtualHost block","I mods-available/eap, under tls-config tls-common":"In mods-available/eap, under tls-config tls-common","Efter varje förnyelse":"After each renewal","Kopiera kommandona":"Copy the commands","Kopiera konfigurationen":"Copy the configuration","Kopiera kommandot":"Copy the command","Kontrollera att freerad kan läsa nyckeln":"Check that freerad can read the key","Kopiera sökvägen":"Copy the path","Sökvägen kopierades.":"Path copied.","Filerna skrivs om på samma sökväg vid varje förnyelse, så länkarna pekar alltid på det aktuella certifikatet. Tjänsten behöver läsas om efter förnyelsen för att börja använda det.":"The files are rewritten at the same path on every renewal, so the links always point to the current certificate. The service needs to be reloaded after renewal to start using it.","Automatiskt via Loopias API. Fungerar för wildcard.":"Automatic via the Loopia API. Works for wildcards.","Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":"Set LOOPIA_API_USER and LOOPIA_API_PASSWORD at the top of the file","LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen":"LOOPIA_API_USER and LOOPIA_API_PASSWORD are missing at the top of the file","Loopia: oväntat svar från API:t":"Loopia: unexpected response from the API","Loopia: för många anrop, försök igen om en stund":"Loopia: too many requests, try again in a while","Loopia: ogiltiga uppgifter":"Loopia: invalid data","Loopia: okänt fel":"Loopia: unknown error","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
+"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","DNS via Loopia":"DNS via Loopia","Pausa under verifieringen":"Pause during validation","Pausas under verifiering":"Paused during validation","Inga":"None","Pausa tjänster under verifiering":"Pause services during validation","Spara":"Save","Inställningen har sparats.":"The setting has been saved.","Att pausa tjänsterna under verifieringen kräver root-behörighet.":"Pausing the services during validation requires root privileges.","Tjänst pausad":"Service paused","Tjänst startad igen":"Service started again","Tjänst kunde inte startas":"Service could not be started","Pausade tjänster ändrade":"Paused services changed","Gäller bara HTTP-verifiering med den inbyggda svararen":"Only applies to HTTP validation with the built-in responder","Sudo-lösenord krävs":"Sudo password required","Lösenordet skickas bara till sudo för den här åtgärden och sparas inte.":"The password is only passed to sudo for this action and is not stored.","Fortsätt":"Continue","Tjänster":"Services","Läs om eller starta om tjänster som använder certifikaten. Konfigurationen testas först, och tjänsten lämnas orörd om testet misslyckas.":"Reload or restart services that use the certificates. The configuration is tested first, and the service is left untouched if the test fails.","Aktiv":"Active","Stoppad":"Stopped","Fel":"Failed","Startar":"Starting","Läser om":"Reloading","Stoppas":"Stopping","systemctl saknas":"systemctl missing","Finns inte":"Not installed","Läs om":"Reload","Starta om":"Restart","Inga tjänster är inställda i SERVICES.":"No services are configured in SERVICES.","Läser status…":"Reading status…","Rättigheter väntar":"Permissions pending","Ägare och rättigheter":"Owner and permissions","Tillämpas direkt och igen efter varje förnyelse. Tomma fält för ägare och grupp lämnar dem oförändrade. Ändringar som kräver root frågar efter sudo-lösenord.":"Applied right away and again after every renewal. Empty owner and group fields leave them unchanged. Changes that need root ask for the sudo password.","Rättigheterna är inte tillämpade, eftersom det kräver sudo. Tillämpa dem nu.":"The permissions have not been applied because that requires sudo. Apply them now.","Certifikat och kedja":"Certificate and chain","Ägare":"Owner","Grupp":"Group","Rättigheter":"Permissions","oförändrad":"unchanged","Hanteraren kan inte läsa nyckeln med nuvarande inställning, så PKCS#12 kan inte skapas. Förnyelse fungerar ändå.":"The manager can't read the key with the current setting, so PKCS#12 can't be created. Renewal still works.","Spara och tillämpa":"Save and apply","Tillämpa nu":"Apply now","Göra nyckeln läsbar för alla?":"Make the key readable by everyone?","Spara ändå":"Save anyway","Att ändra ägare för filerna kräver root-behörighet.":"Changing the owner of the files requires root privileges.","Tjänster: läs om eller starta om":"Services: reload or restart","Nyckeln ägs av freerad, så FreeRADIUS kan läsa den.":"The key is owned by freerad, so FreeRADIUS can read it.","Fel sudo-lösenord":"Wrong sudo password","Hanteraren kan inte läsa nyckeln med nuvarande ägare och rättigheter, så PKCS#12 kan inte skapas":"The manager can't read the key with the current owner and permissions, so PKCS#12 can't be created","sudo är inte installerat. Kör hanteraren som root eller installera sudo.":"sudo is not installed. Run the manager as root or install sudo.","Okänd tjänst":"Unknown service","Åtgärden finns inte för den här tjänsten":"That action isn't available for this service","systemctl finns inte på den här datorn":"systemctl is not available on this computer","Filerna får inte vara skrivbara för alla":"The files must not be writable by everyone","Ogiltiga rättigheter":"Invalid permissions","Rättigheter ändrade":"Permissions changed","Rättigheter tillämpade":"Permissions applied","Rättigheter väntar på sudo":"Permissions waiting for sudo","Tjänst omläst":"Service reloaded","Tjänst omstartad":"Service restarted","Konfigurationstest misslyckades":"Configuration test failed","sudo krävs":"sudo required","Sökvägar på servern":"Paths on the server","Mapp":"Folder","Nyckel":"Key","Certifikat":"Certificate","Symbolisk länk":"Symbolic link","Tjänst":"Service","Skapa länkarna":"Create the links","I server-blocket":"In the server block","I VirtualHost-blocket":"In the VirtualHost block","I mods-available/eap, under tls-config tls-common":"In mods-available/eap, under tls-config tls-common","Efter varje förnyelse":"After each renewal","Kopiera kommandona":"Copy the commands","Kopiera konfigurationen":"Copy the configuration","Kopiera kommandot":"Copy the command","Kontrollera att freerad kan läsa nyckeln":"Check that freerad can read the key","Kopiera sökvägen":"Copy the path","Sökvägen kopierades.":"Path copied.","Filerna skrivs om på samma sökväg vid varje förnyelse, så länkarna pekar alltid på det aktuella certifikatet. Tjänsten behöver läsas om efter förnyelsen för att börja använda det.":"The files are rewritten at the same path on every renewal, so the links always point to the current certificate. The service needs to be reloaded after renewal to start using it.","Automatiskt via Loopias API. Fungerar för wildcard.":"Automatic via the Loopia API. Works for wildcards.","Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":"Set LOOPIA_API_USER and LOOPIA_API_PASSWORD at the top of the file","LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen":"LOOPIA_API_USER and LOOPIA_API_PASSWORD are missing at the top of the file","Loopia: oväntat svar från API:t":"Loopia: unexpected response from the API","Loopia: för många anrop, försök igen om en stund":"Loopia: too many requests, try again in a while","Loopia: ogiltiga uppgifter":"Loopia: invalid data","Loopia: okänt fel":"Loopia: unknown error","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
 "Du lägger in en TXT-post själv. Fungerar för wildcard.":"You add a TXT record yourself. Works for wildcards.","Automatiskt via Cloudflares API. Fungerar för wildcard.":"Automatic via the Cloudflare API. Works for wildcards.","Filer läggs i en mapp som din webbserver delar ut på port 80.":"Files are placed in a folder your web server serves on port 80.","Hanteraren svarar själv på port 80 under verifieringen.":"The manager answers on port 80 itself during validation.",
 "Väntar på DNS":"Awaiting DNS","Beställer":"Ordering","Verifierar":"Validating","Utfärdar":"Issuing","Misslyckades":"Failed","Avbruten":"Cancelled","Förnyelse misslyckades":"Renewal failed","Behöver förnyas":"Needs renewal","Pågår":"In progress","Fel eller återkallade":"Failed or revoked",
 "Väntar på dig, behöver förnyas eller har fel":"Waiting for you, needs renewal or has errors","Förnyas automatiskt":"Renews automatically","Auto":"Auto","Test":"Test","Publikt certifikat":"Public certificate","Publikt":"Public",
@@ -2721,6 +2843,12 @@ const TRP=[
  [/^Användaren (.+) får inte köra (.+) med sudo$/,"The user $1 is not allowed to run $2 with sudo"],[/^Användaren (.+) finns inte$/,"The user $1 does not exist"],[/^Gruppen (.+) finns inte$/,"The group $1 does not exist"],[/^Ogiltigt namn: (.+)$/,"Invalid name: $1"],
  [/^Programmet (.+) finns inte på den här datorn$/,"The program $1 is not installed on this computer"],[/^Tjänsten (.+) finns inte på den här datorn$/,"The service $1 is not installed on this computer"],[/^(.+) svarade inte inom (\d+) sekunder$/,"$1 did not respond within $2 seconds"],
  [/^Konfigurationstestet misslyckades, (.+?) lämnades orörd: ([\s\S]*)$/,"The configuration test failed, $1 was left untouched: $2"],
+ [/^Tjänster som kör stoppas medan hanteraren behöver port (\d+) och startas igen direkt efteråt, även vid automatisk förnyelse\.$/,"Running services are stopped while the manager needs port $1 and started again right after, also at automatic renewal."],
+ [/^Tjänster som kör stoppas medan hanteraren svarar på port (\d+) och startas igen direkt efteråt, även vid automatisk förnyelse\. Utan root krävs sudo-lösenord vid förnyelse från panelen, och för automatisk förnyelse en sudo-regel utan lösenord\.$/,"Running services are stopped while the manager answers on port $1 and started again right after, also at automatic renewal. Without root, renewing from the panel asks for the sudo password, and automatic renewal needs a sudo rule without password."],
+ [/^Automatisk förnyelse kunde inte pausa tjänsterna utan lösenord: ([\s\S]+?)\. Förnya här och ange sudo-lösenordet, eller kör hanteraren som root\.$/,"Automatic renewal could not pause the services without a password: $1. Renew here and enter the sudo password, or run the manager as root."],
+ [/^(.+) kunde inte pausas: sudo kräver lösenord\. Förnya från panelen eller kör hanteraren som root$/,"$1 could not be paused: sudo requires a password. Renew from the panel or run the manager as root"],
+ [/^(.+) kunde inte pausas: (.+)$/,"$1 could not be paused: $2"],[/^(.+) kunde inte startas igen: (.+)$/,"$1 could not be started again: $2"],
+ [/^HTTP på port (\d+)$/,"HTTP on port $1"],[/^Hanteraren svarar själv på port (\d+) under verifieringen\.$/,"The manager answers on port $1 itself during validation."],
  [/^Kunde inte skriva till (.+?): (.+)$/,"Could not write to $1: $2"],[/^Hittade ingen Cloudflare-zon för (.+)\. Kontrollera att token har åtkomst till zonen$/,"No Cloudflare zone was found for $1. Check that the token has access to the zone"],
  [/^TXT-posterna syntes inte i DNS inom (\d+) sekunder$/,"The TXT records did not appear in DNS within $1 seconds"],[/^Utfärdaren svarade inte i tid \((verifiering|utfärdande)\)$/,r=>"The CA did not respond in time ("+(r[1]==="verifiering"?"validation":"issuance")+")"],
  [/^Verifieringen av (.+?) misslyckades: (.+)$/,"Validation of $1 failed: $2"],[/^Beställningen blev (\S+): (.*)$/,"The order became $1: $2"],
@@ -2940,7 +3068,7 @@ function renderFiles(it){const rows=it.map(i=>{const[s,c]=st(i);return`<tr class
  $("#files").innerHTML=`<thead><tr><th>Namn</th><th>Typ</th><th>Status</th>${FCOLS.map(c=>`<th style="text-align:center">${c}</th>`).join("")}</tr></thead><tbody>${rows||'<tr><td colspan="9" class="muted">Inga filer här än.</td></tr>'}</tbody>`}
 function renderLog(){const g=$("#logf").value,rows=(D.audit||[]).filter(e=>!g||LOGG[g].includes(e.action));
  $("#logn").textContent=rows.length+" "+(rows.length===1?"händelse":"händelser");
- $("#aud").innerHTML=`<thead><tr><th>Tid</th><th>Händelse</th><th>Namn</th><th>Av</th><th>Detaljer</th></tr></thead><tbody>${rows.map(e=>{const c=e.action==="revoke"||e.action==="login_failed"||e.action==="acme_failed"||e.action==="acme_revoked"||e.action==="service_test_failed"?"s-r":e.action==="acme_due"||e.action==="perm_pending"?"s-w":e.action==="acme_deleted"||e.action==="acme_cancel"?"s-d":LOGG.del.includes(e.action)||e.action==="logout"?"s-d":LOGG.auth.includes(e.action)?"s-p":"s-ok";const det=[e.method&&ML[e.method],e.on!==undefined&&(e.on?"på":"av"),e.error,e.ip&&"från "+e.ip,e.reason&&(RS[e.reason]||e.reason),e.cascade&&"via överordnad CA",e.via,e.issuer&&"utfärdare: "+e.issuer,e.days&&e.days+" dagar",e.format&&"format: "+e.format,e.replaced&&"ersatte befintlig",e.cert&&"cert "+e.cert,e.key&&"key "+e.key,e.active&&e.active,e.attempted&&e.attempted].filter(Boolean).join(", ");
+ $("#aud").innerHTML=`<thead><tr><th>Tid</th><th>Händelse</th><th>Namn</th><th>Av</th><th>Detaljer</th></tr></thead><tbody>${rows.map(e=>{const c=e.action==="revoke"||e.action==="login_failed"||e.action==="acme_failed"||e.action==="acme_revoked"||e.action==="service_test_failed"||e.action==="service_start_failed"?"s-r":e.action==="acme_due"||e.action==="perm_pending"?"s-w":e.action==="acme_deleted"||e.action==="acme_cancel"?"s-d":LOGG.del.includes(e.action)||e.action==="logout"?"s-d":LOGG.auth.includes(e.action)?"s-p":"s-ok";const det=[e.method&&ML[e.method],e.on!==undefined&&(e.on?"på":"av"),e.error,e.ip&&"från "+e.ip,e.reason&&(RS[e.reason]||e.reason),e.cascade&&"via överordnad CA",e.via,e.issuer&&"utfärdare: "+e.issuer,e.days&&e.days+" dagar",e.format&&"format: "+e.format,e.replaced&&"ersatte befintlig",e.cert&&(e.action==="service_stop"?e.cert:"cert "+e.cert),e.services&&e.services,e.key&&"key "+e.key,e.active&&e.active,e.attempted&&e.attempted].filter(Boolean).join(", ");
   return`<tr><td class="when">${new Date(e.t).toLocaleString("sv-SE")}</td><td><span class="pill ${c}">${AL[e.action]||esc(e.action)}</span></td><td>${e.kind==="public"&&pitem(e.id)?`<button class="link" type="button" data-pgoto="${e.id}">${esc(e.cn)}</button>`:e.kind!=="public"&&e.id&&item(e.id)?`<button class="link" type="button" data-goto="${e.id}">${esc(e.cn)}</button>`:esc(e.cn||(e.action==="login_failed"?e.user:"")||"")}</td><td>${esc(e.by||"–")}</td><td class="muted">${esc(det)}</td></tr>`}).join("")||'<tr><td colspan="5" class="muted">Inga händelser än.</td></tr>'}</tbody>`}
 function tabs(it){const nf=it.reduce((a,i)=>a+i.files.length,0);
  const T={tree:["tree","Förtroendekedja",""],public:["globe","Publika certifikat",PUBD.items.length],files:["folder","Filer",nf],log:["log","Händelselogg",(D.audit||[]).length]};
@@ -2978,7 +3106,7 @@ async function loadPub(quiet){try{const d=await api("/api/public");
   if(PBUSY.includes(p.state)||p.state==="awaiting_dns"){if(!m.state&&m.issuedAt&&m.issuedAt!==p.issuedAt)toast("Certifikatet för "+m.cn+" utfärdades.");
    else if(m.state==="failed")toast("Beställningen för "+m.cn+" misslyckades.","bad");else if(m.state==="awaiting_dns"&&p.state!=="awaiting_dns")toast("Lägg in TXT-posterna för "+m.cn+".")}}
  pprev=Object.fromEntries(d.items.map(m=>[m.id,{state:m.state,issuedAt:m.issuedAt}]));
- PUBD=d;if(psel&&!pitem(psel))psel=null;renderPub();renderPTrees();tabs(scope().it);
+ PUBD=d;httpLabels();if(psel&&!pitem(psel))psel=null;renderPub();renderPTrees();tabs(scope().it);
  if(changed){try{D.audit=(await api("/api/audit")).items;renderLog();tabs(scope().it)}catch(x){}}
  clearTimeout(ptimer);if(d.items.some(m=>PBUSY.includes(m.state)))ptimer=setTimeout(()=>loadPub(true),2000)}
  catch(e){if(!e.auth&&!quiet)toast(e.message,"bad")}}
@@ -3002,6 +3130,7 @@ function pseal(m){const c=pst(m)[1];if(!m.notAfter){return `<div class="seal s-$
 function pfacts(m){const R=[],add=(k,v)=>R.push(`<dt>${k}</dt><dd>${v}</dd>`),live=!!m.notAfter;
  add("Utfärdare",esc(m.providerName)+(m.issuerCN?` <span class="muted">${esc(m.issuerCN)}${m.issuerO?", "+esc(m.issuerO):""}</span>`:"")+(m.test?' <span class="flag">Test</span>':""));
  add("Verifiering",esc(ML[m.method])+(m.webroot?` <span class="muted mono">${esc(m.webroot)}</span>`:""));
+ if(m.method==="http-builtin")add("Pausas under verifiering",esc((m.stopSvc||[]).map(x=>((PUBD.services||[]).find(v=>v.id===x)||{name:x}).name).join(", ")||"Inga"));
  add("Nyckel",esc(m.alg)+(m.profile?` <span class="muted">profil ${esc(m.profile)}</span>`:""));
  if(live){const d=left(m);add("Giltigt till",fmt(m.notAfter)+(!m.revoked?` <span class="muted">${d>=0?d+" dagar kvar":"gick ut för "+(-d)+" dagar sedan"}</span>`:""))}
  if(live&&!m.revoked)add("Förnyelse",m.autoRenew?"Automatiskt, omkring "+fmt(m.renewAt):m.method==="dns-manual"?"Manuellt, med nya TXT-poster":"Manuellt"+(m.renewAt?` <span class="muted">rekommenderas från ${fmt(m.renewAt)}</span>`:""));
@@ -3042,13 +3171,14 @@ function pstatusBox(m){
   return `<div class="stepbox busy"><ol class="steps">${[["ordering","Beställer"],["validating","Verifierar domänerna"],["issuing","Utfärdar certifikatet"]].map((s,n)=>`<li class="${n<i?"done":n===i?"now":""}"><span class="dot"></span>${s[1]}</li>`).join("")}</ol><p>${esc(hint)}</p></div>`}
  if(m.state==="failed")return `<div class="act danger"><h3>${m.notAfter?"Förnyelsen misslyckades":"Beställningen misslyckades"}</h3><p class="errtxt">${esc(m.lastError||"")}</p><div class="arow"><button class="btn" type="button" id="uretry">${ic("refresh")}Försök igen</button></div></div>`;
  if(m.state==="cancelled")return `<div class="stepbox"><h3>Beställningen avbröts</h3><p>Inget certifikat utfärdades. Du kan försöka igen eller ta bort posten.</p><div class="arow"><button class="btn" type="button" id="uretry">${ic("refresh")}Försök igen</button></div></div>`;
- if(m.renewDue&&!m.revoked)return `<div class="stepbox"><h3>Dags att förnya</h3><p>${m.method==="dns-manual"?"Certifikatet förnyas inte automatiskt eftersom DNS-posterna läggs in manuellt. Förnya nu och lägg in de nya TXT-posterna.":"Förnya certifikatet innan det går ut."}</p><div class="arow"><button class="btn pri" type="button" id="uretry">${ic("refresh")}Förnya nu</button></div></div>`;
+ if(m.renewDue&&!m.revoked)return `<div class="stepbox"><h3>Dags att förnya</h3><p>${m.method==="dns-manual"?"Certifikatet förnyas inte automatiskt eftersom DNS-posterna läggs in manuellt. Förnya nu och lägg in de nya TXT-posterna.":m.renewBlock?"Automatisk förnyelse kunde inte pausa tjänsterna utan lösenord: "+m.renewBlock+". Förnya här och ange sudo-lösenordet, eller kör hanteraren som root.":"Förnya certifikatet innan det går ut."}</p><div class="arow"><button class="btn pri" type="button" id="uretry">${ic("refresh")}Förnya nu</button></div></div>`;
  return ""}
 function pacts(m){const S=[],busy=PBUSY.includes(m.state)||m.state==="awaiting_dns",has=m.files.includes("cert.pem");
  S.push(`<div class="act"><h3>Förnya nu</h3><p>${m.method==="dns-manual"?"Ett nytt certifikat beställs med samma domäner. Du får nya TXT-poster att lägga in.":"Ett nytt certifikat beställs med samma domäner och verifieringssätt."}</p><div class="arow"><button class="btn" type="button" id="urenew"${busy?" disabled":""}>${ic("refresh")}Förnya nu</button></div></div>`);
  if(!m.revoked)S.push(`<div class="act"><h3>Automatisk förnyelse</h3><p>${m.method==="dns-manual"?"Går inte med manuell DNS-verifiering. Du får en markering när det är dags att förnya.":"Förnyas när utfärdaren föreslår det, annars när en tredjedel av giltighetstiden återstår."}</p><label class="chk" style="margin:0"><input type="checkbox" id="uauto"${m.autoRenew?" checked":""}${m.method==="dns-manual"?" disabled":""}><span>Förnya automatiskt</span></label></div>`);
  if(has&&m.files.includes("key.pem")){const hp=m.files.includes("bundle.p12");
   S.push(`<div class="act"><h3>PKCS#12</h3><p>${hp?"bundle.p12 finns. Skapa en ny för att byta lösenord eller format.":"Ingen bundle.p12 finns. Den innehåller nyckel, certifikat och hela kedjan."}</p><div class="arow"><input id="upw" type="password" placeholder="Lösenord" autocomplete="new-password" aria-label="Lösenord för PKCS#12"><select id="uleg" aria-label="Format"><option value="">Modern (AES-256)</option><option value="1">Legacy (3DES, SHA-1)</option></select><button class="btn" type="button" id="umk">${ic("pkg")}${hp?"Skapa om":"Skapa p12"}</button>${hp?`<button class="btn warn" type="button" id="udp12">${ic("trash")}Ta bort p12</button>`:""}</div></div>`)}
+ if(m.method==="http-builtin")S.push(`<div class="act"><h3>Pausa tjänster under verifiering</h3><p>Tjänster som kör stoppas medan hanteraren svarar på port ${PUBD.httpPort} och startas igen direkt efteråt, även vid automatisk förnyelse. Utan root krävs sudo-lösenord vid förnyelse från panelen, och för automatisk förnyelse en sudo-regel utan lösenord.</p>${m.svcError?`<div class="warnbox">${esc(m.svcError)}</div>`:""}<div class="stopc" id="ustop">${stopBoxes("us",m.stopSvc||[])}</div><div class="arow" style="margin-top:12px"><button class="btn" type="button" id="ustopsave">Spara</button></div></div>`);
  if(has&&PUBD.permOk){const w=m.permWant||{cert:{},key:{}},n=m.permNow||{},row=(k,t,f)=>{const x=w[k]||{},c=n[k];
    return`<div class="permk"><h4>${t} <span class="muted" style="font-weight:400">${f}</span>${c?`<span class="now">${esc(c.user)}:${esc(c.group)} ${esc(c.mode)}</span>`:""}</h4><div class="permr"><div><label for="pu${k}">Ägare</label><input id="pu${k}" list="dlusers" value="${esc(x.user||"")}" placeholder="${esc(c?c.user:"oförändrad")}" autocomplete="off" spellcheck="false"></div><div><label for="pg${k}">Grupp</label><input id="pg${k}" list="dlgroups" value="${esc(x.group||"")}" placeholder="${esc(c?c.group:"oförändrad")}" autocomplete="off" spellcheck="false"></div><div><label for="pm${k}">Rättigheter</label><input id="pm${k}" value="${esc(x.mode||"")}" inputmode="numeric" maxlength="4" autocomplete="off"></div></div></div>`};
   S.push(`<div class="act"><h3>Ägare och rättigheter</h3><p>Tillämpas direkt och igen efter varje förnyelse. Tomma fält för ägare och grupp lämnar dem oförändrade. Ändringar som kräver root frågar efter sudo-lösenord.</p>${m.permPending?`<div class="warnbox">${m.permError?esc(m.permError):"Rättigheterna är inte tillämpade, eftersom det kräver sudo. Tillämpa dem nu."}</div>`:""}${row("cert","Certifikat och kedja","cert.pem, chain.pem")}${row("key","Nyckel","key.pem, bundle.p12")}
@@ -3078,6 +3208,7 @@ function pdetail(){const el=$("#pdetail"),m=pitem(psel);
   if(m.files.includes("bundle.p12")&&!await ask({title:"Ersätta bundle.p12?",body:"Den befintliga PKCS#12-filen för "+m.cn+" skrivs över.",ok:"Ersätt"}))return;
   pgo("p12",{id:m.id,p12pw:$("#upw").value,p12legacy:$("#uleg").value==="1"},"PKCS#12 skapad för "+m.cn+".")});
  B("#udp12",async()=>{if(await ask({title:"Ta bort bundle.p12?",body:"Certifikat och nyckel för "+m.cn+" finns kvar, och du kan skapa en ny p12 senare.",ok:"Ta bort",danger:true}))pgo("delp12",{id:m.id},"PKCS#12-filen togs bort.")});
+ B("#ustopsave",()=>pgo("stopsvc",{id:m.id,stop:stopSel("#ustop")},"Inställningen har sparats."));
  B("#uperm",async()=>{const v=k=>({user:$("#pu"+k).value.trim(),group:$("#pg"+k).value.trim(),mode:$("#pm"+k).value.trim()}),body={id:m.id,cert:v("cert"),key:v("key")};
   for(const k of ["cert","key"])if(!/^0?[0-7]{3}$/.test(body[k].mode)){toast("Rättigheterna ska anges som tre siffror 0–7, till exempel "+(k==="key"?"640":"644")+".","bad");$("#pm"+k).focus();return}
   if(parseInt(body.key.mode,8)&4&&!await ask({title:"Göra nyckeln läsbar för alla?",body:"Med "+body.key.mode+" kan alla användare på datorn läsa den privata nyckeln för "+m.cn+".",ok:"Spara ändå",danger:true}))return;
@@ -3086,7 +3217,7 @@ function pdetail(){const el=$("#pdetail"),m=pitem(psel);
  B("#urev",()=>doPRevoke(m,$("#ursn").value));B("#udel",()=>doPDelete(m));
  if(pdtab==="txt"){B("#ucptxt",()=>copy($("#utxt").textContent,"Utskriften kopierades."));
   api("/api/public/detail?id="+encodeURIComponent(m.id)).then(t=>{if(psel===m.id&&$("#utxt"))$("#utxt").textContent=t.text}).catch(e=>{if($("#utxt"))$("#utxt").textContent=e.message})}}
-async function pgo(a,body,msg){try{const r=await api("/api/public/"+a,body);await loadPub(true);if(msg)toast(msg);
+async function pgo(a,body,msg){try{const r=await sapi("/api/public/"+a,body,"Att pausa tjänsterna under verifieringen kräver root-behörighet.");if(r===null)return null;await loadPub(true);if(msg)toast(msg);
  if(["renew","continue"].includes(a)){clearTimeout(ptimer);ptimer=setTimeout(()=>loadPub(true),800)}
  try{D.audit=(await api("/api/audit")).items;renderLog();tabs(scope().it)}catch(x){}return r}catch(e){if(!e.auth)toast(e.message,"bad");return null}}
 async function doPRevoke(m,reason){if(await ask({title:"Återkalla "+m.cn+"?",body:"Certifikatet återkallas hos "+m.providerName+". Orsak: "+PRS[reason]+". Det går inte att ångra.",ok:"Återkalla",danger:true,typeName:m.cn}))pgo("revoke",{id:m.id,reason},m.cn+" återkallades hos utfärdaren.")}
@@ -3107,9 +3238,11 @@ function ppick(id){pmark(id);if(isPhone())openSheet();else if(innerWidth<1180)$(
 function ptags(){$("#pdoms").querySelectorAll(".tag").forEach(t=>t.remove());pdoms.forEach((s,n)=>{const t=document.createElement("span");t.className="tag";
  t.innerHTML=`<em>${s.startsWith("*.")?"wildcard":"DNS"}</em>${esc(s)}<button type="button" aria-label="Ta bort ${esc(s)}">${ic("x")}</button>`;t.querySelector("button").onclick=()=>{pdoms.splice(n,1);ptags();pmethUpd();$("#pdomin").focus()};$("#pdoms").insertBefore(t,$("#pdomin"))})}
 function paddDom(){$("#pdomin").value.split(/[\s,;]+/).map(v=>v.trim().toLowerCase().replace(/\.$/,"")).filter(Boolean).forEach(v=>{if(!pdoms.includes(v))pdoms.push(v)});$("#pdomin").value="";ptags();pmethUpd()}
-function setPMeth(k){pmeth=k;$$("#pmeth .kc").forEach(b=>b.setAttribute("aria-pressed",b.dataset.m===k));$("#pwebW").hidden=k!=="http-webroot";$("#pportH").hidden=k!=="http-builtin";
+function setPMeth(k){pmeth=k;$$("#pmeth .kc").forEach(b=>b.setAttribute("aria-pressed",b.dataset.m===k));$("#pwebW").hidden=k!=="http-webroot";$("#pportH").hidden=k!=="http-builtin";$("#pstopW").hidden=k!=="http-builtin";
  const man=k==="dns-manual";$("#pauto").disabled=man;if(man)$("#pauto").checked=false;else if(!pautoTouched)$("#pauto").checked=PUBD.autoRenew;
  $("#pautoH").textContent=man?"Manuell DNS-verifiering kan inte förnyas automatiskt. Du får en markering när det är dags.":"Förnyas när utfärdaren föreslår det, annars när en tredjedel av giltighetstiden återstår."}
+function httpLabels(){const p=PUBD.httpPort||80;ML["http-builtin"]="HTTP på port "+p;MDESC["http-builtin"]="Hanteraren svarar själv på port "+p+" under verifieringen.";
+ const b=$('#pmeth .kc[data-m="http-builtin"]');if(b){b.querySelector("b").textContent=ML["http-builtin"];b.querySelector(".d").textContent=MDESC["http-builtin"]}}
 function pdefMeth(){return PUBD.cloudflare?"dns-cloudflare":PUBD.loopia?"dns-loopia":"dns-manual"}
 function pmethUpd(){const wild=pdoms.some(d=>d.startsWith("*."));
  $$("#pmeth .kc").forEach(b=>{const m=b.dataset.m,off=(m==="dns-cloudflare"&&!PUBD.cloudflare)||(m==="dns-loopia"&&!PUBD.loopia)||(wild&&m.startsWith("http"));b.disabled=off;
@@ -3126,13 +3259,17 @@ function openPub(){const ps=PUBD.providers||[];
  const def=ps.find(p=>p.id===PUBD.default&&p.available&&(!p.eab||p.eabOk))||ps.find(p=>p.available&&(!p.eab||p.eabOk));if(def)$("#pprov").value=def.id;
  pdoms=[];ptags();$("#pdomin").value="";$("#pweb").value=PUBD.webroot||"";$("#palg").value="P-256";$("#pagree").checked=false;$("#perr").textContent="";pautoTouched=false;
  $("#pportH").textContent="Port "+PUBD.httpPort+" måste vara ledig på den här datorn och nåbar från internet för alla domänerna.";
+ $("#pstop").innerHTML=stopBoxes("ps",PUBD.stopDefault||[]);$("#pstopH").textContent="Tjänster som kör stoppas medan hanteraren behöver port "+PUBD.httpPort+" och startas igen direkt efteråt, även vid automatisk förnyelse.";
  $("#pemailH").textContent=PUBD.email?"Kontaktadress för kontot: "+PUBD.email:"Ingen kontaktadress är inställd. Sätt ACME_EMAIL överst i filen för att få viktiga meddelanden från utfärdaren.";
  pmethUpd();setPMeth(pdefMeth());$("#dPub").showModal();$("#pdomin").focus();pprovChange()}
+function stopBoxes(px,sel){return (PUBD.services||[]).map(v=>`<label class="chk"><input type="checkbox" data-stop="${v.id}" id="${px}_${v.id}"${sel.includes(v.id)?" checked":""}><span>${esc(v.name)}</span></label>`).join("")||'<span class="muted">Inga tjänster är inställda i SERVICES.</span>'}
+const stopSel=sel=>$$(sel+" [data-stop]").filter(x=>x.checked).map(x=>x.dataset.stop);
 async function pubNow(){paddDom();const b=$("#pgo");$("#perr").textContent="";
  if(!pdoms.length){$("#perr").textContent="Ange minst ett domännamn.";return}
  if(!$("#pagreeW").hidden&&!$("#pagree").checked){$("#perr").textContent="Godkänn utfärdarens villkor för att skapa ett ACME-konto.";return}
  b.disabled=true;b.textContent="Beställer…";
- try{const r=await api("/api/public/order",{provider:$("#pprov").value,domains:pdoms,method:pmeth,webroot:$("#pweb").value,alg:$("#palg").value,profile:$("#pprof").value||"",autoRenew:$("#pauto").checked,agree:$("#pagree").checked});
+ try{const r=await sapi("/api/public/order",{provider:$("#pprov").value,domains:pdoms,method:pmeth,webroot:$("#pweb").value,alg:$("#palg").value,profile:$("#pprof").value||"",autoRenew:$("#pauto").checked,agree:$("#pagree").checked,stopSvc:pmeth==="http-builtin"?stopSel("#pstop"):[]},"Att pausa tjänsterna under verifieringen kräver root-behörighet.");
+  if(!r){b.disabled=false;b.textContent="Beställ certifikat";return}
   psel=r.id;pdtab="info";$("#dPub").close();setView("public");await loadPub(true);openSheet();toast("Beställningen har skickats. Följ förloppet i detaljvyn.");clearTimeout(ptimer);ptimer=setTimeout(()=>loadPub(true),800)}
  catch(e){$("#perr").textContent=e.message}b.disabled=false;b.textContent="Beställ certifikat"}
 

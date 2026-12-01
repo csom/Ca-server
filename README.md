@@ -40,7 +40,7 @@ Everything lives in a single Python file. It uses only the Python standard libra
   | DNS-01 Cloudflare | Creates the TXT records through the Cloudflare API, waits until they are visible, then removes them | Yes |
   | DNS-01 Loopia | Creates the TXT records through the LoopiaAPI (XML-RPC), waits until Loopia's name servers serve them, then removes the records and any subdomain it created | Yes |
   | HTTP-01 webroot | Writes the challenge file into an existing web server's document root | Yes |
-  | HTTP-01 built-in | Starts a temporary responder on port 80 only while validation runs | Yes |
+  | HTTP-01 built-in | Starts a temporary responder on port 80 (or `ACME_HTTP_PORT`) only while validation runs. Can pause nginx/Apache meanwhile. | Yes |
 
 - **Wildcards** via DNS-01
 - **Certificate profiles** – offered automatically when the CA advertises them (e.g. Let's Encrypt `classic`, `tlsserver`, `shortlived`)
@@ -49,6 +49,7 @@ Everything lives in a single Python file. It uses only the Python standard libra
 - **Server paths and symlink helpers** – each certificate shows its absolute file paths with copy buttons, plus ready-made `ln -s` commands, config lines and reload commands for nginx, Apache and FreeRADIUS
 - **Owner and permissions per certificate** – set owner, group and mode for the certificate/chain and for the key/`.p12`. Defaults come from `PUBLIC_CERT_MODE` (644) and `PUBLIC_KEY_MODE` (640). They are applied right away and again after every renewal.
 - **Service control** – reload or restart nginx, Apache and FreeRADIUS from the panel (Tools → Services, or the buttons in the symlink tab). The configuration test (`nginx -t`, `apache2ctl configtest`, `freeradius -XC`) runs first, and the service is left untouched if it fails.
+- **Pause the web server during HTTP-01** – with the built-in responder, running services such as nginx or Apache are stopped just before the responder takes the port and started again right after, also when validation fails, at automatic renewal and after a crash or restart mid-validation. Default from `ACME_HTTP_STOP_SERVICES`, changeable per certificate.
 - **sudo when needed** – when the manager doesn't run as root, actions that need root ask for the sudo password. It is passed to `sudo` on stdin for that one action and is never stored or logged.
 - Interrupted orders are marked as failed on restart, so nothing hangs in a pending state
 
@@ -130,6 +131,7 @@ All settings are plain variables at the top of `ca_server.py`. They are validate
 | `ACME_WEBROOT` | `""` | Default webroot for HTTP-01, e.g. `/var/www/html` |
 | `ACME_HTTP_HOST` | `"0.0.0.0"` | Bind address for the built-in HTTP-01 responder |
 | `ACME_HTTP_PORT` | `80` | Port for the built-in responder (must be reachable from the internet) |
+| `ACME_HTTP_STOP_SERVICES` | `[]` | Services from `SERVICES` to pause while the built-in responder needs the port, e.g. `["nginx"]`. Default for new certificates. |
 | `CLOUDFLARE_API_TOKEN` | `""` | Token with *Zone → DNS → Edit* |
 | `ACME_DNS_RESOLVERS` | `["1.1.1.1", "8.8.8.8"]` | Resolvers used to check that TXT records are visible |
 | `ACME_DNS_TIMEOUT` | `300` | Max seconds to wait for Cloudflare TXT records |
@@ -171,6 +173,10 @@ sudo ln -sfn $D/key.pem   /etc/freeradius/3.0/certs/radius-example-com.key.pem
 - **Reload after renewal.** The service keeps the old certificate until it rereads the files. Use the reload/restart buttons in the detail view or under Tools → Services, or run `systemctl reload nginx` / `reload apache2` / `restart freeradius`.
 - **Permissions.** Certificates default to 644 and keys to 640, owned by the user running the manager. nginx and Apache read them as root at startup, so that is fine. FreeRADIUS reads them as `freerad`: under *Actions → Owner and permissions*, set the key's group to `freerad` (or `ssl-cert`). The folders on the way to the files must be searchable (`x`) for the service user.
 - **Renewal without sudo.** After a renewal the new files belong to the manager's user and the chosen owner/group is applied again. Changing the group only needs the manager's user to be a **member** of that group (`sudo usermod -aG freerad <user>`). Changing the *owner* to another user needs root. If the manager runs without root, the certificate is then flagged *Permissions pending* until you click *Apply now* and enter the sudo password. The simplest setup that needs no sudo at renewal: leave the owner empty, set the key group to `freerad`, and add the manager's user to that group.
+- **Pausing services at automatic renewal.** Stopping and starting a service needs root. When the manager isn't root, a renewal started from the panel asks for the sudo password and keeps it in memory only until the services are running again. Automatic renewal can't ask, so it checks first with `sudo -n -l`. If it isn't allowed, the certificate is flagged *Renewal due* and nothing is stopped. Run the manager as root, or allow exactly these commands without a password, for example in `/etc/sudoers.d/ca-manager`:
+  ```
+  ca ALL=(root) NOPASSWD: /usr/bin/systemctl stop nginx, /usr/bin/systemctl start nginx
+  ```
 - **FreeRADIUS says `Failed parsing configuration item "private_key_file"`.** FreeRADIUS checks that it can open the file while reading its configuration, as `freerad`. Test with `sudo -u freerad cat /etc/freeradius/3.0/certs/<id>.key.pem > /dev/null && echo OK`, and use `namei -l` on the real path to find a folder without `x` (a `CA_DIR` under `/root` or a `700` home folder is the usual cause). The FreeRADIUS tab in the detail view warns when it finds such a folder.
 
 ---
