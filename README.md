@@ -4,7 +4,7 @@ A self-contained web interface for running your own certificate authority — ro
 
 Everything lives in a single Python file. It uses only the Python standard library and calls the `openssl` command line tool in the background, so it runs anywhere Python and OpenSSL are available, including a Raspberry Pi.
 
-> **Status:** Tested against OpenSSL 3.0 and Python 3.13 with headless Chrome (desktop and mobile viewports) and a local RFC 8555 mock ACME server. It has **not** been verified against live Let's Encrypt, ZeroSSL, Google Trust Services, the Cloudflare or Loopia APIs, or physical phones. Use `letsencrypt-staging` first.
+> **Status:** Tested against OpenSSL 3.0 and Python 3.13 with headless Chrome (desktop and mobile viewports), a local RFC 8555 mock ACME server and test doubles of the OpenSSH client. It has **not** been verified against live Let's Encrypt, ZeroSSL, Google Trust Services, the Cloudflare or Loopia APIs, a real OpenSSH server, or physical phones. Use `letsencrypt-staging` first.
 
 ---
 
@@ -43,6 +43,7 @@ Everything lives in a single Python file. It uses only the Python standard libra
   | HTTP-01 built-in | Starts a temporary responder on port 80 (or `ACME_HTTP_PORT`) only while validation runs. Can pause nginx/Apache meanwhile. | Yes |
 
 - **Wildcards** via DNS-01
+- **IP address certificates** – IPv4 and IPv6 addresses as SAN (alone or together with DNS names) when the `shortlived` profile is used. Let's Encrypt issues these since January 2026, valid for about 6 days, validated over HTTP-01 only and without a Common Name. Adding an IP selects `shortlived` automatically when the CA offers it, and DNS methods are disabled. Public CAs only accept publicly reachable addresses. A custom ACME server is not restricted by the panel.
 - **Certificate profiles** – offered automatically when the CA advertises them (e.g. Let's Encrypt `classic`, `tlsserver`, `shortlived`)
 - **Automatic renewal** – follows the CA's ACME Renewal Information (ARI, RFC 9773) window and falls back to renewing when one third of the lifetime remains. Renewals send `replaces` so the CA can link old and new orders.
 - **Revoke, delete, `.p12`** and file downloads, the same as for private certificates
@@ -52,6 +53,20 @@ Everything lives in a single Python file. It uses only the Python standard libra
 - **Pause the web server during HTTP-01** – with the built-in responder, running services such as nginx or Apache are stopped just before the responder takes the port and started again right after, also when validation fails, at automatic renewal and after a crash or restart mid-validation. Default from `ACME_HTTP_STOP_SERVICES`, changeable per certificate.
 - **sudo when needed** – when the manager doesn't run as root, actions that need root ask for the sudo password. It is passed to `sudo` on stdin for that one action and is never stored or logged.
 - Interrupted orders are marked as failed on restart, so nothing hangs in a pending state
+
+### Distribution over SSH/SCP
+
+- **Per certificate, several targets** – every public and private certificate has a *Distribution* tab. Add one channel per target server, so the same certificate can go to several servers.
+- **Two methods:**
+  - **SSH** – each file is written to a temporary file and moved into place, so a service never reads half a file. The folder is created if missing. Optional `sudo` (needs a NOPASSWD rule on the target), mode per file type and owner (`user:group`).
+  - **SCP** – plain `scp -p` as the target user. It also works for accounts limited to scp, and keeps the local file modes.
+- **Choose files and names** – full chain, certificate, private key, issuer chain only, `.p12`. Leaf certificates default to full chain + key, and CAs to the certificate only.
+- **Command afterwards** – e.g. `sudo systemctl reload nginx`, run on the target after copying
+- **Schedule** – hourly, daily or weekly, plus automatically after issue/renewal (public certificates) and *Distribute now*. Scheduled runs skip unchanged certificates by default.
+- **SSH keys** – generate an ed25519 key or paste an existing one (no passphrase) under *Tools → SSH keys and distribution*. The public key is shown ready for `authorized_keys`, and the private key is stored with mode 600 and never shown again.
+- **Host key checking** – the manager keeps its own `known_hosts`. The first connection shows the server's fingerprint for approval, and a changed host key stops distribution until you approve the new key. `StrictHostKeyChecking=yes` and `BatchMode=yes` are always used.
+- **Test connection** – checks the host key, the login, whether the target folder exists and is writable, and sudo
+- **Status and log** – each channel shows *Up to date*, *New version to send* or the last error. Every run, and every change to keys or channels, is logged.
 
 ### Interface
 
@@ -67,8 +82,9 @@ Everything lives in a single Python file. It uses only the Python standard libra
 - Python **3.8+** (no third-party packages)
 - OpenSSL **1.1.1+** command line tool (`openssl` on `PATH`)
 - A modern browser
+- For distribution: the OpenSSH client (`ssh`, `scp`, `ssh-keygen`, `ssh-keyscan`)
 
-Debian/Ubuntu/Raspberry Pi OS: `sudo apt install python3 openssl`
+Debian/Ubuntu/Raspberry Pi OS: `sudo apt install python3 openssl openssh-client`
 
 ---
 
@@ -146,6 +162,14 @@ All settings are plain variables at the top of `ca_server.py`. They are validate
 | `LOOPIA_NAMESERVERS` | `["ns1.loopia.se", "ns2.loopia.se"]` | Queried directly, so a cached "not found" from a public resolver can't delay validation |
 | `LOOPIA_DNS_TIMEOUT` | `1800` | Max seconds to wait for Loopia to publish the TXT records |
 
+### Distribution
+
+| Setting | Default | Description |
+|---|---|---|
+| `SSH_BIN` / `SCP_BIN` | `"ssh"` / `"scp"` | OpenSSH client programs |
+| `SSH_CONNECT_TIMEOUT` | `15` | Seconds to wait for a target server to answer |
+| `DIST_TIMEOUT` | `120` | Max seconds per file copy or remote command |
+
 **EAB credentials:**
 - ZeroSSL: dashboard → Developer → EAB Credentials
 - Google Trust Services: `gcloud publicca external-account-keys create`
@@ -178,6 +202,23 @@ sudo ln -sfn $D/key.pem   /etc/freeradius/3.0/certs/radius-example-com.key.pem
   ca ALL=(root) NOPASSWD: /usr/bin/systemctl stop nginx, /usr/bin/systemctl start nginx
   ```
 - **FreeRADIUS says `Failed parsing configuration item "private_key_file"`.** FreeRADIUS checks that it can open the file while reading its configuration, as `freerad`. Test with `sudo -u freerad cat /etc/freeradius/3.0/certs/<id>.key.pem > /dev/null && echo OK`, and use `namei -l` on the real path to find a folder without `x` (a `CA_DIR` under `/root` or a `700` home folder is the usual cause). The FreeRADIUS tab in the detail view warns when it finds such a folder.
+
+---
+
+## Distributing certificates to other servers
+
+1. **Create a key** under *Tools → SSH keys and distribution*, and copy the public key.
+2. **On the target server**, add it for the user that will receive the files:
+   ```bash
+   echo 'ssh-ed25519 AAAA... ca-manager@pi' >> ~/.ssh/authorized_keys
+   ```
+   To write into root-owned folders such as `/etc/nginx/ssl`, either give the user its own folder, or allow exactly what is needed with sudo, e.g. in `/etc/sudoers.d/ca-deploy`:
+   ```
+   deploy ALL=(root) NOPASSWD: /bin/sh, /usr/bin/systemctl reload nginx
+   ```
+   Allowing `/bin/sh` effectively gives full root. Prefer a folder the user owns plus a narrow rule for the reload command.
+3. **Add a channel** on the certificate's *Distribution* tab, then click *Test connection*. Compare the fingerprint with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the target and approve it.
+4. **Click *Distribute now***, and set a schedule or *Send automatically after issue and renewal*.
 
 ---
 
@@ -240,7 +281,12 @@ ca-data/
 │   ├── bundle.p12            # if created
 │   └── req.csr               # CSRs
 ├── _public/<id>/             # public (ACME) certificates
-└── _acme/<provider>/         # ACME account keys
+├── _acme/<provider>/         # ACME account keys
+└── _dist/                    # distribution (mode 700)
+    ├── channels.json
+    ├── keys.json
+    ├── keys/<id>, <id>.pub   # SSH keys (private key mode 600)
+    └── known_hosts           # approved host keys, separate from ~/.ssh
 ```
 
 Back up the whole directory. Copying it to another machine moves the entire CA.
@@ -257,6 +303,7 @@ Back up the whole directory. Copying it to another machine moves the entire CA.
 - DNS-01 manual certificates cannot renew automatically
 - Automated DNS-01 is supported for Cloudflare and Loopia only
 - Buypass is not included (its ACME service was discontinued in 2025)
+- Distribution uses key-based SSH only (no passwords, no passphrase-protected keys). It has been tested against test doubles of the OpenSSH tools, not a live OpenSSH server.
 
 ---
 

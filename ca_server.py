@@ -71,9 +71,15 @@ LOOPIA_CUSTOMER_NUMBER = ""            # only for resellers working on a custome
 LOOPIA_NAMESERVERS     = ["ns1.loopia.se", "ns2.loopia.se"]   # asked directly, so a cached "not found" can't delay validation
 LOOPIA_DNS_TIMEOUT     = 1800          # Loopia publishes zone changes with a delay; max seconds to wait
 
+# Distribution of certificates to other servers over SSH/SCP (needs the OpenSSH client, package openssh-client)
+SSH_BIN              = "ssh"
+SCP_BIN              = "scp"
+SSH_CONNECT_TIMEOUT  = 15              # seconds to wait for a target server to answer
+DIST_TIMEOUT         = 120             # max seconds per file copy or remote command
+
 # ══════════════════════════════════ END OF SETTINGS ══════════════════════════════════
 
-import base64, hashlib, hmac, http.cookies, http.server, ipaddress, json, os, re, secrets, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, xmlrpc.client
+import base64, hashlib, hmac, http.cookies, http.server, ipaddress, json, os, re, secrets, shlex, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, xmlrpc.client
 from datetime import datetime, timedelta, timezone
 
 # The environment variables CA_DIR and PORT override the settings above (handy with systemd or Docker).
@@ -119,7 +125,7 @@ def _check_settings():
         except KeyError: errs.append(f"PUBLIC_KEY_GROUP: the group {PUBLIC_KEY_GROUP!r} does not exist")
     if bool(LOOPIA_API_USER) != bool(LOOPIA_API_PASSWORD): errs.append("LOOPIA_API_USER and LOOPIA_API_PASSWORD must both be set (or both empty)")
     if not isinstance(LOOPIA_NAMESERVERS, (list, tuple)) or not LOOPIA_NAMESERVERS: errs.append("LOOPIA_NAMESERVERS must be a non-empty list")
-    for k, v in (("ACME_DNS_TIMEOUT", ACME_DNS_TIMEOUT), ("LOOPIA_DNS_TIMEOUT", LOOPIA_DNS_TIMEOUT)):
+    for k, v in (("ACME_DNS_TIMEOUT", ACME_DNS_TIMEOUT), ("LOOPIA_DNS_TIMEOUT", LOOPIA_DNS_TIMEOUT), ("DIST_TIMEOUT", DIST_TIMEOUT)):
         if not isinstance(v, (int, float)) or v < 30: errs.append(f"{k} must be at least 30 seconds")
     if errs: sys.exit("Errors in the settings at the top of the file:\n  - " + "\n  - ".join(errs))
 _check_settings()
@@ -309,7 +315,7 @@ def act(a, cid, d):
     m = meta(cid)
     if a == "purge":
         if not m.get("deleted"): raise ValueError("Bara raderade poster kan rensas från listan")
-        audit("purge", m); shutil.rmtree(os.path.join(BASE, cid)); return
+        audit("purge", m); shutil.rmtree(os.path.join(BASE, cid)); chans_drop_cert(f"priv:{cid}"); return
     if m.get("deleted"): raise ValueError("Certifikatet är redan raderat")
     if a == "crl":
         if m["kind"] not in ("root", "sub"): raise ValueError("Bara en CA har en CRL")
@@ -1355,11 +1361,32 @@ def pub_audit(action, m, **kw):
     audit(action, {"id": m["id"], "cn": m["domains"][0], "kind": "public"}, **kw)
 
 
-def clean_domains(ds, method):
+def as_ip(v):
+    """Normalised IP address string, or None if v isn't an IP address."""
+    import ipaddress
+    try: return str(ipaddress.ip_address(str(v).strip().strip("[]")))
+    except ValueError: return None
+
+
+def ip_profile(profile):
+    """IP address identifiers are only issued with short-lived profiles (Let's Encrypt: "shortlived")."""
+    return "short" in (profile or "").lower()
+
+
+def clean_domains(ds, method, profile="", provider=""):
     out = []
     for d in ds or []:
         d = str(d).strip().lower().rstrip(".")
         if not d: continue
+        ip = as_ip(d)
+        if ip:
+            import ipaddress
+            if not method.startswith("http"): raise ValueError(f"IP-adressen {ip} kan bara verifieras med HTTP, inte DNS")
+            if provider != "custom" and not ip_profile(profile): raise ValueError(f"IP-adressen {ip} kräver profilen shortlived")
+            if provider != "custom" and not ipaddress.ip_address(ip).is_global:
+                raise ValueError(f"{ip} är inte en publik IP-adress. Publika utfärdare kan bara verifiera adresser som nås från internet")
+            if ip not in out: out.append(ip)
+            continue
         if not DOMAIN_RE.match(d) or len(d) > 253: raise ValueError(f"Ogiltigt domännamn: {d}")
         if d.rsplit(".", 1)[-1] in PRIVATE_TLDS or d.endswith(".home.arpa"):
             raise ValueError(f"{d} är inte ett publikt domännamn. Publika utfärdare kan bara verifiera domäner på internet")
@@ -1477,7 +1504,7 @@ def pub_begin(pid):
             new_acc = no_rep = False   # each problem gets one retry: a lost account, and an ARI hint the CA doesn't know
             while True:
                 ac = _session(m)
-                payload = {"identifiers": [{"type": "dns", "value": d} for d in m["domains"]]}
+                payload = {"identifiers": [{"type": "ip" if as_ip(d) else "dns", "value": d} for d in m["domains"]]}
                 if m.get("profile"): payload["profile"] = m["profile"]
                 if renew and not no_rep and ac.dir.get("renewalInfo") and ari_certid(m) and not m.get("revoked"): payload["replaces"] = ari_certid(m)
                 try:
@@ -1584,9 +1611,9 @@ def _validate_issue(pid, ac):
     dr = os.path.join(PUB, pid)
     knew, cnew = os.path.join(dr, "key.new.pem"), os.path.join(dr, "chain.new.pem")
     ossl("genpkey", "-algorithm", ALGS[m["alg"]][0], "-pkeyopt", ALGS[m["alg"]][1], "-out", knew); os.chmod(knew, 0o600)
-    cn = next((d for d in m["domains"] if not d.startswith("*.") and len(d) <= 64), "")
+    cn = next((d for d in m["domains"] if not d.startswith("*.") and not as_ip(d) and len(d) <= 64), "")   # never an IP as CN
     csr = ossl_bin("req", "-new", "-key", knew, "-subj", f"/CN={cn}" if cn else "/", "-outform", "DER",
-                   "-addext", "subjectAltName=" + ",".join("DNS:" + d for d in m["domains"]))
+                   "-addext", "subjectAltName=" + ",".join(("IP:" if as_ip(d) else "DNS:") + d for d in m["domains"]))
     o, _ = ac.post(od["finalize"], {"csr": b64u(csr)})
     if o.get("status") != "valid": o = _poll(ac, od["url"], ("valid",), "utfärdande")
     if o.get("status") != "valid": raise AcmeError(f"Beställningen blev {o.get('status')}: {_problem(o.get('error') or {})}")
@@ -1610,6 +1637,7 @@ def _validate_issue(pid, ac):
     m.pop("order", None)
     psave(m)
     pub_audit("acme_renewed" if renewed else "acme_issued", m, issuer=info["issuerCN"])
+    dist_after_change(f"pub:{pid}")
     ari_refresh(pid)
 
 
@@ -1633,11 +1661,11 @@ def pub_new(d):
     if provider == "custom" and not ACME_CUSTOM_DIRECTORY: raise ValueError("ACME_CUSTOM_DIRECTORY saknas överst i filen")
     if p.get("eab") and not all((ACME_EAB.get(provider) or {}).get(k) for k in ("kid", "hmac_key")):
         raise ValueError(f"{p['name']} kräver EAB-nycklar. Fyll i ACME_EAB överst i filen")
-    domains = clean_domains(d.get("domains"), method)
     alg = d.get("alg") or "P-256"
     if alg not in ("P-256", "P-384", "RSA-2048", "RSA-3072"): raise ValueError("Okänd nyckeltyp")
     profile = str(d.get("profile") or "")
     if profile and not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", profile): raise ValueError("Ogiltig profil")
+    domains = clean_domains(d.get("domains"), method, profile, provider)
     webroot = ""
     if method == "http-webroot":
         webroot = (d.get("webroot") or ACME_WEBROOT or "").strip(); webroot_dir(webroot)
@@ -1650,7 +1678,7 @@ def pub_new(d):
         svc_precheck(stop, d.get("sudo") or None)
     acc = os.path.join(ACC, provider, "account.json")
     if not d.get("agree") and not os.path.exists(acc): raise ValueError("Godkänn utfärdarens villkor för att skapa ett ACME-konto")
-    base = ("wildcard-" if domains[0].startswith("*.") else "") + re.sub(r"[^a-z0-9]+", "-", domains[0]).strip("-")
+    base = ("wildcard-" if domains[0].startswith("*.") else "ip-" if as_ip(domains[0]) else "") + re.sub(r"[^a-z0-9]+", "-", domains[0]).strip("-")
     pid, n = base[:60], 1
     while os.path.exists(os.path.join(PUB, pid)):
         n += 1; pid = f"{base[:56]}-{n}"
@@ -1715,7 +1743,7 @@ def pub_act(a, pid, d):
         if m.get("state") in BUSY: raise ValueError("Vänta tills beställningen är klar eller avbruten")
         _cleanup(m)
         pub_audit("acme_deleted", m)
-        shutil.rmtree(dr); return {}
+        shutil.rmtree(dr); chans_drop_cert(f"pub:{pid}"); return {}
     if a == "p12":
         if not os.path.exists(os.path.join(dr, "key.pem")) or not os.path.exists(os.path.join(dr, "cert.pem")): raise ValueError("Det finns inget certifikat ännu")
         existed = os.path.exists(os.path.join(dr, "bundle.p12"))
@@ -1800,6 +1828,492 @@ def renew_loop():
 
 
 
+# ────────────────────────────── Distribution over SSH/SCP ──────────────────────────────────
+# Channels copy a certificate's files to other servers. Each channel belongs to one certificate
+# ("pub:<id>" or "priv:<id>"), so one certificate can be sent to several servers.
+DIST = os.path.join(BASE, "_dist")
+DKEYS = os.path.join(DIST, "keys")
+KNOWN_HOSTS = os.path.join(DIST, "known_hosts")
+DIST_LOCK, DIST_RUN = threading.RLock(), {}
+DIST_KINDS = ("fullchain", "cert", "key", "chain", "p12")
+HOST_RE = re.compile(r"^(?!-)[A-Za-z0-9.-]{1,253}$|^[0-9A-Fa-f:]{2,39}$")
+RPATH_RE = re.compile(r"^(?!-)[A-Za-z0-9._/+@=-]{1,300}$")
+RNAME_RE = re.compile(r"^(?!-)(?!\.\.?$)[A-Za-z0-9._+@=-]{1,120}$")
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def _dist_init():
+    os.makedirs(DKEYS, exist_ok=True)
+    for d in (DIST, DKEYS):
+        try: os.chmod(d, 0o700)
+        except OSError: pass
+
+
+def ssh_tools():
+    return {k: bool(shutil.which(v)) for k, v in (("ssh", SSH_BIN), ("scp", SCP_BIN), ("keygen", "ssh-keygen"), ("keyscan", "ssh-keyscan"))}
+
+
+def _jload(path, default):
+    try:
+        with open(path, encoding="utf-8") as f: return json.load(f)
+    except (OSError, ValueError): return default
+
+
+def _jsave(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, indent=1, ensure_ascii=False)
+    os.chmod(tmp, 0o600); os.replace(tmp, path)
+
+
+def chans():
+    return _jload(os.path.join(DIST, "channels.json"), [])
+
+
+def chans_save(cs):
+    _dist_init(); _jsave(os.path.join(DIST, "channels.json"), cs)
+
+
+def keys():
+    return _jload(os.path.join(DIST, "keys.json"), [])
+
+
+def ssh_fp(blob_b64):
+    """OpenSSH SHA256 fingerprint of a base64 public key blob."""
+    return "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(blob_b64)).digest()).decode().rstrip("=")
+
+
+# ── SSH keys ──
+def key_new(d):
+    t = ssh_tools()
+    if not t["keygen"]: raise ValueError("ssh-keygen saknas. Installera paketet openssh-client")
+    name = str(d.get("name") or "").strip()[:60] or "Nyckel"
+    _dist_init()
+    kid = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:30] or "key"
+    kid = f"{kid}-{secrets.token_hex(3)}"
+    path = os.path.join(DKEYS, kid)
+    pasted = str(d.get("private") or "").strip()
+    if pasted:
+        txt = pasted.replace("\r\n", "\n").replace("\r", "\n").strip() + "\n"   # OpenSSH needs the final newline
+        if "PRIVATE KEY" not in txt or len(txt) > 20000: raise ValueError("Det där ser inte ut som en privat SSH-nyckel")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f: f.write(txt)
+        r = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", path], capture_output=True, text=True, timeout=20)
+        if r.returncode != 0:
+            os.remove(path)
+            low = (r.stderr or "").lower()
+            if "passphrase" in low: raise ValueError("Nyckeln är skyddad med en lösenfras. Ta bort lösenfrasen (ssh-keygen -p) eller skapa en ny nyckel här")
+            raise ValueError("Nyckeln kunde inte läsas: " + (r.stderr or "").strip()[:200])
+        pub = r.stdout.strip()
+        source = "imported"
+    else:
+        r = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"ca-manager@{socket.gethostname()}", "-f", path],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        if r.returncode != 0: raise ValueError("ssh-keygen misslyckades: " + (r.stderr or "").strip()[:200])
+        os.chmod(path, 0o600)
+        with open(path + ".pub") as f: pub = f.read().strip()
+        source = "generated"
+    parts = pub.split()
+    if len(parts) < 2: raise ValueError("Kunde inte läsa den publika nyckeln")
+    with open(path + ".pub", "w") as f: f.write(pub + "\n")
+    k = {"id": kid, "name": name, "type": parts[0], "pub": pub, "fp": ssh_fp(parts[1]), "created": now(), "source": source}
+    with DIST_LOCK:
+        ks = keys(); ks.append(k); _jsave(os.path.join(DIST, "keys.json"), ks)
+    audit("sshkey_" + source, {"id": kid, "cn": name, "kind": "sshkey"}, fp=k["fp"])
+    return k
+
+
+def key_del(kid):
+    with DIST_LOCK:
+        used = [c for c in chans() if c.get("key") == kid]
+        if used: raise ValueError(f"Nyckeln används av {len(used)} distributionskanal(er). Byt nyckel i dem först")
+        ks = keys(); k = next((x for x in ks if x["id"] == kid), None)
+        if not k: raise ValueError("Okänd nyckel")
+        _jsave(os.path.join(DIST, "keys.json"), [x for x in ks if x["id"] != kid])
+    for f in (kid, kid + ".pub"):
+        try: os.remove(os.path.join(DKEYS, f))
+        except FileNotFoundError: pass
+    audit("sshkey_deleted", {"id": kid, "cn": k["name"], "kind": "sshkey"}, fp=k["fp"])
+
+
+# ── host keys (our own known_hosts, never the user's) ──
+def kh_name(host, port):
+    return host if int(port) == 22 else f"[{host}]:{port}"
+
+
+def kh_lines():
+    try:
+        with open(KNOWN_HOSTS) as f: return [l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")]
+    except FileNotFoundError: return []
+
+
+def kh_known(host, port):
+    n = kh_name(host, port)
+    out = []
+    for l in kh_lines():
+        p = l.split()
+        if len(p) >= 3 and n in p[0].split(","):
+            try: out.append({"type": p[1], "fp": ssh_fp(p[2])})
+            except (ValueError, base64.binascii.Error): pass
+    return out
+
+
+def host_scan(host, port):
+    if not ssh_tools()["keyscan"]: raise ValueError("ssh-keyscan saknas. Installera paketet openssh-client")
+    try:
+        r = subprocess.run(["ssh-keyscan", "-T", "10", "-p", str(port), "--", host], capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{host}:{port} svarade inte")
+    out = []
+    for l in r.stdout.splitlines():
+        p = l.split()
+        if l.startswith("#") or len(p) < 3: continue
+        try: out.append({"type": p[1], "fp": ssh_fp(p[2]), "line": l.strip()})
+        except (ValueError, base64.binascii.Error): pass
+    if not out:
+        err = " ".join(x for x in (r.stderr or "").splitlines() if not x.startswith("#"))[:200]
+        raise ValueError(f"Kunde inte hämta värdnyckeln från {host}:{port}" + (f": {err}" if err else ". Kontrollera adress, port och brandvägg"))
+    return out
+
+
+def host_trust(host, port, fps):
+    scanned = host_scan(host, port)
+    if sorted(fps or []) != sorted(x["fp"] for x in scanned):
+        raise ValueError("Värdnyckeln har ändrats sedan den visades. Testa anslutningen igen")
+    n = kh_name(host, port)
+    with DIST_LOCK:
+        _dist_init()
+        keep = [l for l in kh_lines() if n not in l.split()[0].split(",")]
+        with open(KNOWN_HOSTS + ".tmp", "w") as f: f.write("\n".join(keep + [x["line"] for x in scanned]) + "\n")
+        os.chmod(KNOWN_HOSTS + ".tmp", 0o600); os.replace(KNOWN_HOSTS + ".tmp", KNOWN_HOSTS)
+    audit("hostkey_trusted", {"id": n, "cn": n, "kind": "host"}, fp=", ".join(fps))
+
+
+# ── channels ──
+def dist_cert(ref):
+    """(kind, id, folder, display name, meta) for "pub:<id>" or "priv:<id>"."""
+    kind, _, cid = str(ref).partition(":")
+    if kind not in ("pub", "priv") or not re.fullmatch(r"[a-z0-9-]+", cid): raise ValueError("Ogiltigt certifikat")
+    try:
+        if kind == "pub":
+            m = pmeta(cid); return kind, cid, os.path.join(PUB, cid), (m.get("domains") or [cid])[0], m
+        m = meta(cid); return kind, cid, os.path.join(BASE, cid), m.get("cn", cid), m
+    except (OSError, ValueError):
+        raise ValueError("Certifikatet finns inte längre")
+
+
+def next_run(s, after=None):
+    """Next local time for a schedule {type: off|hourly|daily|weekly, time: "HH:MM", day: "mon".."sun"}."""
+    t = (s or {}).get("type", "off")
+    if t == "off": return ""
+    after = after or datetime.now().astimezone()
+    hh, mm = (int(x) for x in ((s.get("time") or "03:15").split(":") + ["0"])[:2])
+    if t == "hourly":
+        c = after.replace(minute=mm, second=0, microsecond=0)
+        while c <= after: c += timedelta(hours=1)
+        return c.isoformat()
+    c = after.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if t == "daily":
+        while c <= after: c += timedelta(days=1)
+        return c.isoformat()
+    wd = WEEKDAYS.index(s.get("day") or "mon")
+    c += timedelta(days=(wd - c.weekday()) % 7)
+    while c <= after: c += timedelta(days=7)
+    return c.isoformat()
+
+
+def chan_check(d, old=None):
+    """Validate a channel from the panel and return the stored form."""
+    c = dict(old or {})
+    kind, cid, _dr, _n, _m = dist_cert(d.get("cert") or c.get("cert"))
+    c["cert"] = f"{kind}:{cid}"
+    c["name"] = str(d.get("name") or "").strip()[:60]
+    host = str(d.get("host") or "").strip().strip("[]")
+    if not HOST_RE.match(host): raise ValueError("Ogiltig värd")
+    try: port = int(d.get("port") or 22)
+    except ValueError: port = 0
+    if not 1 <= port <= 65535: raise ValueError("Ogiltig port")
+    user = str(d.get("user") or "").strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", user): raise ValueError("Ogiltigt användarnamn")
+    if not any(k["id"] == d.get("key") for k in keys()): raise ValueError("Välj en SSH-nyckel")
+    method = d.get("method") if d.get("method") in ("scp", "ssh") else "ssh"
+    rdir = str(d.get("dir") or "").strip().rstrip("/") or "."
+    if not RPATH_RE.match(rdir) or "/../" in f"/{rdir}/": raise ValueError("Ogiltig målmapp. Använd bokstäver, siffror och . _ - / +")
+    files = {}
+    for k in DIST_KINDS:
+        v = str((d.get("files") or {}).get(k) or "").strip()
+        if v and not RNAME_RE.match(v): raise ValueError(f"Ogiltigt filnamn: {v}")
+        if v: files[k] = v
+    if not files: raise ValueError("Välj minst en fil att skicka")
+    if len(set(files.values())) != len(files): raise ValueError("Två filer har samma namn på målservern")
+    modes = {}
+    for k, dflt in (("cert", "644"), ("key", "600")):
+        v = str((d.get("modes") or {}).get(k) or dflt).strip()
+        if not re.fullmatch(r"0?[0-7]{3}", v) or int(v, 8) & 0o002: raise ValueError("Rättigheterna ska vara tre siffror 0–7 och inte skrivbara för alla")
+        modes[k] = v[-3:]
+    owner = str(d.get("owner") or "").strip()
+    if owner and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}(:[A-Za-z_][A-Za-z0-9_.-]{0,31})?|:[A-Za-z_][A-Za-z0-9_.-]{0,31}", owner):
+        raise ValueError("Ägare anges som användare, användare:grupp eller :grupp")
+    post = str(d.get("post") or "").strip()
+    if len(post) > 500 or "\n" in post: raise ValueError("Kommandot efteråt ska vara en rad och högst 500 tecken")
+    s = d.get("schedule") or {}
+    st = s.get("type") if s.get("type") in ("off", "hourly", "daily", "weekly") else "off"
+    tm = str(s.get("time") or "03:15")
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", tm): raise ValueError("Ange tiden som TT:MM")
+    day = s.get("day") if s.get("day") in WEEKDAYS else "mon"
+    c.update(host=host, port=port, user=user, key=d["key"], method=method, dir=rdir, files=files, modes=modes,
+             owner=owner if method == "ssh" else "", sudo=bool(d.get("sudo")) and method == "ssh", post=post,
+             onChange=bool(d.get("onChange", True)) and kind == "pub", onlyChanged=bool(d.get("onlyChanged", True)),
+             enabled=bool(d.get("enabled", True)), schedule={"type": st, "time": tm, "day": day})
+    c["nextRun"] = next_run(c["schedule"]) if c["enabled"] else ""
+    return c
+
+
+def chan_save(d):
+    with DIST_LOCK:
+        cs = chans()
+        old = next((x for x in cs if x["id"] == d.get("id")), None) if d.get("id") else None
+        if d.get("id") and not old: raise ValueError("Okänd kanal")
+        c = chan_check(d, old)
+        if not old:
+            c["id"] = secrets.token_hex(4); c["created"] = now(); cs.append(c)
+        else:
+            cs = [c if x["id"] == c["id"] else x for x in cs]
+        chans_save(cs)
+    _k, _i, _dr, n, _m = dist_cert(c["cert"])
+    audit("dist_saved" if old else "dist_added", {"id": c["cert"], "cn": n, "kind": "dist"}, target=chan_target(c))
+    return c
+
+
+def chan_del(chid, quiet=False):
+    with DIST_LOCK:
+        cs = chans(); c = next((x for x in cs if x["id"] == chid), None)
+        if not c: raise ValueError("Okänd kanal")
+        chans_save([x for x in cs if x["id"] != chid])
+    if not quiet: audit("dist_deleted", {"id": c["cert"], "cn": c["cert"].split(":", 1)[1], "kind": "dist"}, target=chan_target(c))
+
+
+def chans_drop_cert(ref):
+    """Remove every channel of a certificate that is gone for good."""
+    with DIST_LOCK:
+        cs = chans(); keep = [x for x in cs if x.get("cert") != ref]
+        if len(keep) != len(cs): chans_save(keep)
+
+
+def chan_target(c):
+    h = f"[{c['host']}]" if ":" in c["host"] else c["host"]
+    return f"{c['user']}@{h}:{c['dir']}" + (f" (port {c['port']})" if int(c["port"]) != 22 else "")
+
+
+def _ssh_opts(c):
+    k = os.path.join(DKEYS, c["key"])
+    return ["-i", k, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={KNOWN_HOSTS}", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR"]
+
+
+def _ssh_err(c, r, what):
+    err = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()
+    low = err.lower()
+    if "remote host identification has changed" in low:
+        return f"Värdnyckeln för {c['host']} har ändrats. Testa anslutningen och godkänn den nya nyckeln om ändringen är väntad"
+    if "host key verification failed" in low:
+        return f"Värdnyckeln för {c['host']} är inte godkänd. Testa anslutningen för att se och godkänna den"
+    if "permission denied (publickey" in low or "permission denied (" in low and "password" in low:
+        return f"Inloggningen nekades för {c['user']}@{c['host']}. Lägg in den publika nyckeln i ~/.ssh/authorized_keys hos {c['user']}"
+    if "unprotected private key" in low or "bad permissions" in low:
+        return "SSH vägrar använda nyckelfilen eftersom rättigheterna är för öppna"
+    if "sudo:" in low and ("password is required" in low or "terminal is required" in low):
+        return f"sudo på {c['host']} kräver lösenord. Lägg in en NOPASSWD-regel för {c['user']} eller använd en mapp användaren får skriva i"
+    if r.returncode == 255 and ("connect to host" in low or "could not resolve" in low or "timed out" in low or "no route" in low):
+        return f"Kunde inte ansluta till {c['host']}:{c['port']}: " + err.splitlines()[-1][:200]
+    lines = [l for l in err.splitlines() if l.strip()][-3:]
+    return f"{what} misslyckades" + (": " + " ".join(lines)[:400] if lines else f" (slutkod {r.returncode})")
+
+
+def _ssh(c, cmd, data=None, timeout=None):
+    full = [SSH_BIN] + _ssh_opts(c) + ["-p", str(c["port"]), f"{c['user']}@{c['host']}", cmd]
+    try:
+        return subprocess.run(full, input=data, capture_output=True, timeout=timeout or DIST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{c['host']} svarade inte inom {timeout or DIST_TIMEOUT} sekunder")
+    except FileNotFoundError:
+        raise ValueError("ssh saknas. Installera paketet openssh-client")
+
+
+def _txt(r):
+    return subprocess.CompletedProcess(r.args, r.returncode, (r.stdout or b"").decode("utf-8", "replace"), (r.stderr or b"").decode("utf-8", "replace"))
+
+
+def dist_sources(c):
+    """Local files to send: [(kind, local path, remote name, mode)]. Temporary files are cleaned by the caller."""
+    kind, cid, dr, _n, m = dist_cert(c["cert"])
+    if m.get("deleted") or (kind == "pub" and not os.path.exists(os.path.join(dr, "cert.pem"))):
+        raise ValueError("Certifikatet har inga filer att skicka")
+    if m.get("revoked"): raise ValueError("Certifikatet är återkallat och skickas inte ut")
+    out, tmp = [], []
+    for k, rname in c["files"].items():
+        src = {"fullchain": "chain.pem", "cert": "cert.pem", "key": "key.pem", "p12": "bundle.p12", "chain": "chain.pem"}[k]
+        p = os.path.join(dr, src)
+        if not os.path.exists(p):
+            raise ValueError({"p12": "PKCS#12-filen finns inte. Skapa den under Åtgärder först", "key": "Certifikatet har ingen privat nyckel här"}.get(k, f"{src} saknas"))
+        if not os.access(p, os.R_OK): raise ValueError(f"Hanteraren kan inte läsa {src} med nuvarande ägare och rättigheter")
+        if k == "chain":   # issuers only: the full chain without the certificate itself
+            with open(p) as f: rest = certs_in(f.read())[1:]
+            if not rest: raise ValueError("Certifikatet har ingen utfärdarkedja")
+            fd, tp = tempfile.mkstemp(prefix="chain-", dir=DIST); os.close(fd); tmp.append(tp)
+            with open(tp, "w") as f: f.write("".join(rest))
+            os.chmod(tp, 0o644); p = tp
+        out.append((k, p, rname, c["modes"]["key"] if k in ("key", "p12") else c["modes"]["cert"]))
+    return out, tmp
+
+
+def dist_fp(c):
+    _k, _i, dr, _n, _m = dist_cert(c["cert"])
+    h = hashlib.sha256()
+    for f in ("cert.pem", "key.pem", "bundle.p12"):
+        p = os.path.join(dr, f)
+        if os.path.exists(p) and os.access(p, os.R_OK):
+            with open(p, "rb") as fh: h.update(f.encode() + fh.read())
+    cfg = {k: c.get(k) for k in ("host", "port", "user", "method", "dir", "files", "modes", "owner", "sudo", "post")}
+    h.update(json.dumps(cfg, sort_keys=True).encode())
+    return h.hexdigest()[:32]
+
+
+def dist_run(chid, reason="manual", only_changed=False):
+    """Send one channel's files. Returns {"ok", "skipped", "steps", "error"}."""
+    lock = DIST_RUN.setdefault(chid, threading.Lock())
+    if not lock.acquire(blocking=False): raise ValueError("Distributionen pågår redan")
+    try:
+        c = next((x for x in chans() if x["id"] == chid), None)
+        if not c: raise ValueError("Okänd kanal")
+        _k, _i, _dr, cname, _m = dist_cert(c["cert"])
+        steps, tmp, ok, err = [], [], False, ""
+        try:
+            fp = dist_fp(c)
+            if only_changed and c.get("lastOkFp") == fp:
+                return {"ok": True, "skipped": True, "steps": ["Oförändrat sedan förra distributionen"]}
+            srcs, tmp = dist_sources(c)
+            for k, p, rname, mode in srcs:
+                dst = f"{c['dir']}/{rname}"
+                if c["method"] == "scp":
+                    h = f"[{c['host']}]" if ":" in c["host"] else c["host"]
+                    full = [SCP_BIN, "-p", "-q"] + _ssh_opts(c) + ["-P", str(c["port"]), p, f"{c['user']}@{h}:{dst}"]
+                    try: r = subprocess.run(full, capture_output=True, text=True, timeout=DIST_TIMEOUT)
+                    except FileNotFoundError: raise ValueError("scp saknas. Installera paketet openssh-client")
+                    except subprocess.TimeoutExpired: raise ValueError(f"{c['host']} svarade inte inom {DIST_TIMEOUT} sekunder")
+                    if r.returncode != 0: raise ValueError(_ssh_err(c, r, f"Kopieringen av {rname}"))
+                else:
+                    q = shlex.quote
+                    own = f' && chown {q(c["owner"])} "$t"' if c.get("owner") else ""
+                    script = (f'umask 077; d={q(c["dir"])}; mkdir -p "$d" && t=$(mktemp "$d/.ca-manager-XXXXXX") || exit 1; '
+                              f'trap \'rm -f "$t"\' EXIT; cat > "$t" && chmod {mode} "$t"{own} && mv -f "$t" "$d"/{q(rname)} && trap - EXIT')
+                    cmd = ("sudo -n sh -c " if c.get("sudo") else "sh -c ") + q(script)
+                    with open(p, "rb") as f: r = _txt(_ssh(c, cmd, f.read()))
+                    if r.returncode != 0: raise ValueError(_ssh_err(c, r, f"Skrivningen av {rname}"))
+                steps.append(f"{rname} → {dst}")
+            if c.get("post"):
+                r = _txt(_ssh(c, c["post"]))
+                if r.returncode != 0: raise ValueError(_ssh_err(c, r, "Kommandot efteråt"))
+                out = (r.stdout or "").strip().splitlines()
+                steps.append("Kommando: " + c["post"] + (f" ({out[-1][:120]})" if out else ""))
+            ok = True
+        except ValueError as e:
+            err = str(e)
+        finally:
+            for t in tmp:
+                try: os.remove(t)
+                except OSError: pass
+        with DIST_LOCK:
+            cs = chans()
+            for x in cs:
+                if x["id"] == chid:
+                    x.update(lastRun=now(), lastOk=ok, lastError=err, lastReason=reason)
+                    if ok: x.update(lastOkAt=now(), lastOkFp=fp)
+            chans_save(cs)
+        audit("dist_ok" if ok else "dist_failed", {"id": c["cert"], "cn": cname, "kind": "dist"},
+              target=chan_target(c), reason=reason, **({"error": err[:300]} if err else {}))
+        return {"ok": ok, "skipped": False, "steps": steps, "error": err}
+    finally:
+        lock.release()
+
+
+def dist_test(d):
+    """Check host key, login, the target folder and sudo. Unknown or changed host keys are returned for approval."""
+    c = next((x for x in chans() if x["id"] == d.get("id")), None) if d.get("id") else None
+    c = chan_check(d, c) if not d.get("id") or d.get("host") else c
+    if not c: raise ValueError("Okänd kanal")
+    t = ssh_tools()
+    if not t["ssh"]: raise ValueError("ssh saknas. Installera paketet openssh-client")
+    known = kh_known(c["host"], c["port"])
+    scanned = host_scan(c["host"], c["port"])
+    sfp = sorted(x["fp"] for x in scanned)
+    if not known or not set(x["fp"] for x in known) & set(sfp):
+        return {"needTrust": True, "changed": bool(known), "host": c["host"], "port": c["port"],
+                "keys": [{"type": x["type"], "fp": x["fp"]} for x in scanned], "known": known}
+    q = shlex.quote
+    probe = (f'echo login-ok; d={q(c["dir"])}; if [ -d "$d" ]; then [ -w "$d" ] && echo dir-writable || echo dir-readonly; else echo dir-missing; fi; '
+             + ("sudo -n true 2>/dev/null && echo sudo-ok || echo sudo-no" if c.get("sudo") else "true"))
+    r = _txt(_ssh(c, probe, timeout=SSH_CONNECT_TIMEOUT + 20))
+    if r.returncode != 0 or "login-ok" not in r.stdout: raise ValueError(_ssh_err(c, r, "Inloggningen"))
+    o = r.stdout
+    checks = [["ok", f"Inloggad som {c['user']} på {c['host']}"]]
+    if "dir-writable" in o: checks.append(["ok", f"{c['dir']} finns och är skrivbar"])
+    elif "dir-readonly" in o: checks.append(["ok" if c.get("sudo") else "bad", f"{c['dir']} finns men är inte skrivbar för {c['user']}" + ("" if c.get("sudo") else ". Använd SSH-metoden med sudo eller en annan mapp")])
+    else: checks.append(["ok" if c["method"] == "ssh" else "bad", f"{c['dir']} finns inte" + (" och skapas vid första distributionen" if c["method"] == "ssh" else ". Skapa mappen eller använd SSH-metoden")])
+    if c.get("sudo"): checks.append(["ok" if "sudo-ok" in o else "bad", "sudo utan lösenord fungerar" if "sudo-ok" in o else f"sudo kräver lösenord för {c['user']}. Lägg in en NOPASSWD-regel"])
+    return {"ok": all(x[0] == "ok" for x in checks), "checks": checks}
+
+
+def dist_after_change(ref):
+    """After issue/renewal: send to every channel of the certificate that wants it."""
+    for c in chans():
+        if c.get("cert") == ref and c.get("enabled") and c.get("onChange"):
+            threading.Thread(target=lambda i=c["id"]: _dist_bg(i, "renewal"), daemon=True).start()
+
+
+def _dist_bg(chid, reason, only_changed=False):
+    try: dist_run(chid, reason, only_changed)
+    except Exception as e: sys.stderr.write(f"Distribution {chid}: {e}\n")
+
+
+def dist_loop():
+    while True:
+        time.sleep(20)
+        try:
+            nowt = datetime.now().astimezone()
+            due = []
+            with DIST_LOCK:
+                cs = chans(); changed = False
+                for c in cs:
+                    if not c.get("enabled") or (c.get("schedule") or {}).get("type", "off") == "off": continue
+                    if not c.get("nextRun"):
+                        c["nextRun"] = next_run(c["schedule"]); changed = True; continue
+                    if datetime.fromisoformat(c["nextRun"]) <= nowt:
+                        due.append((c["id"], c.get("onlyChanged", True)))
+                        c["nextRun"] = next_run(c["schedule"], nowt); changed = True
+                if changed: chans_save(cs)
+            for chid, oc in due:
+                threading.Thread(target=_dist_bg, args=(chid, "schedule", oc), daemon=True).start()
+        except Exception as e:
+            sys.stderr.write(f"Distribution schedule: {e}\n")
+
+
+def dist_view(ref=None):
+    """Channels (optionally for one certificate) with what the panel needs."""
+    ks = {k["id"]: k for k in keys()}
+    out = []
+    for c in chans():
+        if ref and c.get("cert") != ref: continue
+        x = dict(c); x["target"] = chan_target(c); x["keyName"] = ks.get(c.get("key"), {}).get("name", "")
+        try:
+            _k, _i, _dr, x["certName"], _m = dist_cert(c["cert"])
+            x["changed"] = c.get("lastOkFp") != dist_fp(c)
+        except ValueError:
+            x["certName"], x["changed"] = c["cert"], False
+        out.append(x)
+    return out
+
+
 # ────────────────────────────── HTTP server and API ─────────────────────────────────────────
 class H(http.server.BaseHTTPRequestHandler):
     server_version = "CAHanterare"
@@ -1873,6 +2387,10 @@ class H(http.server.BaseHTTPRequestHandler):
                     "providers": [{"id": k, "name": v["name"], "test": bool(v.get("test")), "eab": bool(v.get("eab")), "available": bool(v["url"]),
                                    "eabOk": all((ACME_EAB.get(k) or {}).get(x) for x in ("kid", "hmac_key"))} for k, v in ACME_PROVIDERS.items()]})
             if p == "/api/services": return self.out(200, {"items": svc_list(), "root": is_root(), "user": run_user()})
+            if p == "/api/dist":
+                ref = urllib.parse.parse_qs(u.query).get("cert", [""])[0]
+                if ref: dist_cert(ref)
+                return self.out(200, {"channels": dist_view(ref or None), "keys": keys(), "tools": ssh_tools(), "runUser": run_user()})
             if p == "/api/public/provider":
                 return self.out(200, pub_provider(urllib.parse.parse_qs(u.query).get("id", [""])[0]))
             if p == "/api/public/detail":
@@ -1938,6 +2456,19 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.out(200, {"cleared": len(gone)})
             if self.path == "/api/link": return self.out(200, {"linked": link_all()})
             if self.path == "/api/public/order": return self.out(200, {"id": pub_new(d)})
+            dm = re.fullmatch(r"/api/dist/(save|delete|run|test|trust|key|keydel)", self.path)
+            if dm:
+                a = dm[1]
+                if a == "save": return self.out(200, {"channel": chan_save(d)})
+                if a == "delete": chan_del(str(d.get("id"))); return self.out(200, {"ok": True})
+                if a == "run": return self.out(200, dist_run(str(d.get("id")), "manual"))
+                if a == "test": return self.out(200, dist_test(d))
+                if a == "trust":
+                    host, port = str(d.get("host") or "").strip("[]"), int(d.get("port") or 22)
+                    if not HOST_RE.match(host) or not 1 <= port <= 65535: raise ValueError("Ogiltig värd")
+                    host_trust(host, port, d.get("fps")); return self.out(200, {"ok": True})
+                if a == "key": return self.out(200, {"key": key_new(d)})
+                if a == "keydel": key_del(str(d.get("id"))); return self.out(200, {"ok": True})
             sm = re.fullmatch(r"/api/services/([a-z0-9-]+)/(reload|restart)", self.path)
             if sm: return self.out(200, svc_action(sm[1], sm[2], d.get("sudo") or None))
             pm = re.fullmatch(r"/api/public/(continue|checkdns|renew|cancel|autorenew|revoke|delete|p12|delp12|perm|applyperm|stopsvc)", self.path)
@@ -1998,6 +2529,7 @@ kbd{font:600 11px ui-monospace,Menlo,monospace;padding:1px 6px;border-radius:4px
 .btn.pri{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .btn.pri:hover{filter:brightness(1.07)}
 .btn.danger{background:var(--bad);border-color:var(--bad);color:var(--bad-ink)}
+.btn.ghost.danger{background:transparent;border-color:transparent;color:var(--bad)}.btn.ghost.danger:hover{background:var(--bad-soft)}
 .btn.warn{color:var(--bad)}
 .btn.ghost{border-color:transparent;background:none}
 .btn.ghost:hover{background:var(--surface-2);border-color:var(--line)}
@@ -2152,6 +2684,16 @@ h3.sec{font-size:13.5px;font-weight:650;margin:22px 0 8px}
 .permk{margin:12px 0 0}.permk h4{margin:0 0 6px;font-size:13px;font-weight:600;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline}.permk h4 .now{font:500 12px ui-monospace,Menlo,monospace;color:var(--muted)}
 .permr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 92px;gap:8px}.permr label{display:block;font-size:12px;color:var(--muted);margin:0 0 3px}.permr input{width:100%}
 .act .warnbox{margin:0 0 10px;padding:8px 10px;border-radius:var(--r-s);background:var(--warn-soft);color:var(--warn);font-size:13px;font-weight:500}
+.dch{border:1px solid var(--line);border-radius:var(--r-s);background:var(--surface);padding:12px 14px;margin:0 0 10px}
+.dch .dt{display:flex;gap:8px 12px;align-items:center;flex-wrap:wrap}.dch .dt b{font-size:14px}.dch .tg{font:12.5px ui-monospace,Menlo,monospace;color:var(--muted);overflow-wrap:anywhere;margin:2px 0 6px}
+.dch .dm{font-size:12.5px;color:var(--muted);line-height:1.6}.dch .dm span+span::before{content:" · "}
+.dch .derr{margin:8px 0 0;padding:6px 10px;border-radius:var(--r-s);background:var(--bad-soft,rgba(200,40,40,.08));color:var(--bad);font-size:12.5px;overflow-wrap:anywhere}
+.dch .arow{margin-top:10px}.dres{margin:8px 0 0;font-size:12.5px;display:grid;gap:3px}.dres .ok{color:var(--ok)}.dres .bad{color:var(--bad)}
+.dfiles{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;align-items:center}.dfiles .chk{margin:0;white-space:nowrap}
+.keyc{border:1px solid var(--line);border-radius:var(--r-s);padding:10px 12px;margin:0 0 10px;background:var(--surface)}.keyc .kh{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.keyc .kf{font:12px ui-monospace,Menlo,monospace;color:var(--muted);overflow-wrap:anywhere}.keyc textarea,#kpriv{width:100%;font:12px ui-monospace,Menlo,monospace;min-height:64px;resize:vertical}
+.dsum{display:grid;gap:6px;margin-top:8px}.dsum .r{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:center;font-size:13px;padding:6px 0;border-top:1px solid var(--line-2)}
+.dsum .r .tg{font:12px ui-monospace,Menlo,monospace;color:var(--muted);overflow-wrap:anywhere}
 .svcl{display:grid;gap:8px}.svc{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-s);background:var(--surface)}
 .svc .sn{font-weight:600}.svc .su{font:12px ui-monospace,Menlo,monospace;color:var(--muted);overflow-wrap:anywhere}.svc .arow{grid-column:1/-1}
 .svcb{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
@@ -2162,6 +2704,7 @@ h3.sec{font-size:13.5px;font-weight:650;margin:22px 0 8px}
 .act.danger{border:1px solid color-mix(in srgb,var(--bad) 32%,var(--line));background:var(--bad-soft);border-radius:var(--r-m);padding:14px;margin-top:6px}
 .act.danger+.act.danger{margin-top:10px}
 .act .chk{margin:0}
+#pipH.bad{color:var(--bad);font-weight:500}
 .stopc{display:flex;flex-wrap:wrap;gap:4px 18px}.stopc .chk{margin:4px 0 0}
 .txtw{position:relative}
 .txtw .btn{position:absolute;top:8px;right:8px}
@@ -2500,7 +3043,7 @@ td.fm{display:none}
  </div>
  <div id="vFiles" class="view" hidden><section class="pane"><div class="sc"><table id="files"></table></div></section></div>
  <div id="vLog" class="view" hidden><section class="pane">
-  <div class="toolbar"><select id="logf" style="width:auto" aria-label="Filtrera händelser"><option value="">Alla händelser</option><option value="new">Utfärdat, importerat och signerat</option><option value="rev">Återkallelser</option><option value="del">Raderingar</option><option value="crl">CRL</option><option value="p12">PKCS#12</option><option value="pub">Publika certifikat</option><option value="svc">Tjänster</option><option value="auth">Inloggningar</option></select><span class="muted" id="logn" style="margin-right:auto;font-size:13px"></span><button class="btn" type="button" data-act="dllog" id="dllogb"></button></div>
+  <div class="toolbar"><select id="logf" style="width:auto" aria-label="Filtrera händelser"><option value="">Alla händelser</option><option value="new">Utfärdat, importerat och signerat</option><option value="rev">Återkallelser</option><option value="del">Raderingar</option><option value="crl">CRL</option><option value="p12">PKCS#12</option><option value="pub">Publika certifikat</option><option value="svc">Tjänster</option><option value="dist">Distribution</option><option value="auth">Inloggningar</option></select><span class="muted" id="logn" style="margin-right:auto;font-size:13px"></span><button class="btn" type="button" data-act="dllog" id="dllogb"></button></div>
   <div class="sc"><table id="aud"></table></div></section></div>
 </main>
 </div>
@@ -2543,7 +3086,7 @@ td.fm{display:none}
   <p class="lead">Certifikatet utfärdas av en publik utfärdare och godtas av webbläsare och enheter utan att du installerar någon egen rot. Domänerna måste finnas på internet. Publika certifikat fungerar som servercertifikat, inte som klientcertifikat.</p>
   <div class="grid2">
    <div class="f full"><label for="pprov">Utfärdare</label><select id="pprov"></select><p class="hint" id="pprovh"></p></div>
-   <div class="f full"><label for="pdomin">Domännamn</label><div class="tagbox" id="pdoms"><input id="pdomin" placeholder="t.ex. radius.example.se. Tryck Enter" autocomplete="off" spellcheck="false" autocapitalize="off"></div><p class="hint">Första namnet blir certifikatets namn. Wildcard, t.ex. *.example.se, kräver DNS-verifiering.</p></div>
+   <div class="f full"><label for="pdomin">Domännamn</label><div class="tagbox" id="pdoms"><input id="pdomin" placeholder="t.ex. radius.example.se. Tryck Enter" autocomplete="off" spellcheck="false" autocapitalize="off"></div><p class="hint">Första namnet blir certifikatets namn. Wildcard, t.ex. *.example.se, kräver DNS-verifiering. IP-adresser kräver profilen shortlived och HTTP-verifiering.</p><p class="hint" id="pipH" hidden></p></div>
    <div class="f full"><span class="lbl">Verifiering av domänerna</span><div class="kinds m5" id="pmeth" role="group" aria-label="Verifiering"></div></div>
    <div class="f full" id="pwebW"><label for="pweb">Webroot</label><input id="pweb" placeholder="/var/www/html" autocomplete="off" spellcheck="false"><p class="hint">Mappen som webbservern delar ut som http://domän/ på port 80. Hanteraren behöver skrivrätt i .well-known/acme-challenge.</p></div>
    <div class="f full"><p class="hint" id="pportH" style="margin:0"></p></div>
@@ -2621,6 +3164,49 @@ td.fm{display:none}
  <div class="db"><p class="sinfo" style="margin:0 0 12px">Läs om eller starta om tjänster som använder certifikaten. Konfigurationen testas först, och tjänsten lämnas orörd om testet misslyckas.</p><div class="svcl" id="svcl"></div></div>
 </dialog>
 
+<dialog class="dlg wide" id="dDist" aria-labelledby="ddT">
+ <div class="dh"><h2 id="ddT">Distributionskanal</h2><button class="btn icon ghost xbtn" type="button" data-close aria-label="Stäng"></button></div>
+ <div class="db">
+  <p class="lead" id="ddLead"></p>
+  <div class="grid2">
+   <div class="f full"><label for="dn">Namn (valfritt)</label><input id="dn" placeholder="t.ex. Webbserver 2" autocomplete="off"></div>
+   <div class="f"><label for="dhost">Värd</label><input id="dhost" placeholder="server.example.se" autocomplete="off" spellcheck="false" autocapitalize="off"></div>
+   <div class="f"><label for="dport">Port</label><input id="dport" inputmode="numeric" value="22" autocomplete="off"></div>
+   <div class="f"><label for="duser">Användare</label><input id="duser" placeholder="deploy" autocomplete="off" spellcheck="false" autocapitalize="off"></div>
+   <div class="f"><label for="dkey">SSH-nyckel</label><select id="dkey"></select><p class="hint"><a href="#" id="dkeys">Hantera SSH-nycklar</a></p></div>
+   <div class="f full"><span class="lbl">Metod</span><div class="segc" role="group" aria-label="Metod" id="dmeth"><button type="button" data-dm="ssh">SSH</button><button type="button" data-dm="scp">SCP</button></div><p class="hint" id="dmethH"></p></div>
+   <div class="f full"><label for="ddir">Målmapp</label><input id="ddir" placeholder="/etc/ssl/example" autocomplete="off" spellcheck="false" autocapitalize="off"><p class="hint">Absolut sökväg, eller relativ till användarens hemkatalog.</p></div>
+   <div class="f full"><span class="lbl">Filer och namn på målservern</span><div class="dfiles" id="dfiles"></div></div>
+   <div class="f dsshonly"><label for="dmc">Rättigheter för certifikat</label><input id="dmc" value="644" inputmode="numeric" maxlength="4" autocomplete="off"></div>
+   <div class="f dsshonly"><label for="dmk">Rättigheter för nyckel</label><input id="dmk" value="600" inputmode="numeric" maxlength="4" autocomplete="off"></div>
+   <div class="f dsshonly"><label for="downer">Ägare (valfritt)</label><input id="downer" placeholder="root:ssl-cert" autocomplete="off" spellcheck="false"><p class="hint">Kräver sudo eller root på målservern.</p></div>
+   <div class="f dsshonly" style="align-self:center"><label class="chk"><input type="checkbox" id="dsudo"><span>Skriv med sudo</span></label><p class="hint">Kräver en sudo-regel utan lösenord för användaren.</p></div>
+   <div class="f full"><label for="dpost">Kommando efteråt (valfritt)</label><input id="dpost" placeholder="t.ex. sudo systemctl reload nginx" autocomplete="off" spellcheck="false"><p class="hint">Körs på målservern efter kopieringen.</p></div>
+   <div class="f"><label for="dsch">Schema</label><select id="dsch"><option value="off">Av</option><option value="hourly">Varje timme</option><option value="daily">Varje dag</option><option value="weekly">Varje vecka</option></select></div>
+   <div class="f" id="dtimeW"><label for="dtime">Tid</label><div style="display:flex;gap:8px"><select id="dday" style="flex:1"><option value="mon">måndag</option><option value="tue">tisdag</option><option value="wed">onsdag</option><option value="thu">torsdag</option><option value="fri">fredag</option><option value="sat">lördag</option><option value="sun">söndag</option></select><input id="dtime" type="time" value="03:15" style="flex:1"></div><p class="hint" id="dtimeH"></p></div>
+   <div class="f full"><label class="chk" id="donchW"><input type="checkbox" id="donch" checked><span>Skicka automatiskt efter utfärdande och förnyelse</span></label>
+    <label class="chk"><input type="checkbox" id="donly" checked><span>Schemalagda körningar bara när certifikatet har ändrats sedan förra lyckade distributionen</span></label>
+    <label class="chk"><input type="checkbox" id="den" checked><span>Kanalen är aktiv</span></label></div>
+  </div>
+  <div class="dres" id="dtres"></div>
+ </div>
+ <div class="df"><button class="btn" type="button" data-close>Avbryt</button><button class="btn" type="button" id="dtest">Testa anslutning</button><button class="btn pri" type="button" id="dsave">Spara</button></div>
+</dialog>
+
+<dialog class="dlg wide" id="dKeys" aria-labelledby="dkT">
+ <div class="dh"><h2 id="dkT">SSH-nycklar och distribution</h2><button class="btn icon ghost xbtn" type="button" data-close aria-label="Stäng"></button></div>
+ <div class="db">
+  <p class="lead">Hanteraren loggar in på målservrarna med en SSH-nyckel utan lösenord. Lägg in den publika nyckeln i ~/.ssh/authorized_keys hos användaren på varje målserver.</p>
+  <div id="ktools"></div>
+  <div id="klist"></div>
+  <div class="act" style="border-top:0;padding-top:4px"><h3>Ny nyckel</h3>
+   <div class="grid2"><div class="f full"><label for="kname">Namn</label><input id="kname" placeholder="t.ex. Distribution" autocomplete="off"></div>
+   <div class="f full"><details><summary>Klistra in en befintlig privat nyckel i stället</summary><textarea id="kpriv" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" spellcheck="false" autocomplete="off"></textarea><p class="hint">Nyckeln får inte ha lösenfras. Den sparas med rättigheten 600 och visas aldrig igen.</p></details></div></div>
+   <div class="arow" style="margin-top:10px"><button class="btn pri" type="button" id="knew">Skapa nyckel</button></div></div>
+  <div class="act"><h3>Alla distributionskanaler</h3><div class="dsum" id="kchans"></div></div>
+ </div>
+</dialog>
+
 <dialog class="dlg" id="dPal" aria-label="Sök och kommandon">
  <div class="pin"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4"/></svg><input id="pq" placeholder="Sök certifikat eller skriv ett kommando" autocomplete="off" spellcheck="false" role="combobox" aria-controls="plist" aria-expanded="true"></div>
  <div class="plist" id="plist" role="listbox"></div>
@@ -2633,9 +3219,10 @@ const KIND={root:"Rot-CA",sub:"Underordnad CA",server:"Server",client:"Klient",c
 const KDESC={root:"Självsignerad toppnivå i ett nytt träd.",sub:"Utfärdar under en rot-CA.",server:"Tjänster: TLS, RADIUS, IPsec.",client:"Användare och enheter, t.ex. 802.1X."};
 let DAYS={root:3650,sub:1825,server:397,client:365};
 let CFG={auth:false,loggedIn:true,user:null,defaults:{org:"",cc:"SE",rootAlg:"P-384",alg:"P-256",days:DAYS,crlDays:90}};
+const DRS={manual:"manuellt",schedule:"schemalagt",renewal:"efter förnyelse"};
 const RS={unspecified:"Ospecificerad",keyCompromise:"Nyckel komprometterad",superseded:"Ersatt av nytt certifikat",cessationOfOperation:"Används inte längre",affiliationChanged:"Tillhörighet ändrad"};
-const AL={acme_order:"Publik beställning",acme_issued:"Publikt utfärdat",acme_renewed:"Publikt förnyat",acme_renew_start:"Förnyelse startad",acme_failed:"Beställning misslyckades",acme_revoked:"Återkallat hos utfärdaren",acme_deleted:"Publikt borttaget",acme_cancel:"Beställning avbruten",acme_autorenew:"Automatisk förnyelse ändrad",acme_due:"Behöver förnyas",perm:"Rättigheter ändrade",perm_applied:"Rättigheter tillämpade",perm_pending:"Rättigheter väntar på sudo",service_reload:"Tjänst omläst",service_restart:"Tjänst omstartad",service_test_failed:"Konfigurationstest misslyckades",service_stop:"Tjänst pausad",service_start:"Tjänst startad igen",service_start_failed:"Tjänst kunde inte startas",acme_stopsvc:"Pausade tjänster ändrade",login:"Inloggning",login_failed:"Misslyckad inloggning",logout:"Utloggning",issue:"Utfärdat",import:"Importerat",csr_new:"CSR skapad",csr_import:"CSR importerad",sign:"CSR signerad",revoke:"Återkallat",delete:"Raderat",purge:"Rensat från listan",csr_delete:"CSR raderad",delcrl:"CRL borttagen",p12:"PKCS#12 skapad",delp12:"PKCS#12 borttagen",crl:"CRL förnyad"};
-const LOGG={new:["issue","import","csr_new","csr_import","sign"],rev:["revoke"],del:["delete","purge","csr_delete","delp12","delcrl"],crl:["crl","delcrl"],p12:["p12","delp12"],auth:["login","login_failed","logout"],pub:["acme_order","acme_issued","acme_renewed","acme_renew_start","acme_failed","acme_revoked","acme_deleted","acme_cancel","acme_autorenew","acme_due","perm","perm_applied","perm_pending","acme_stopsvc"],svc:["service_reload","service_restart","service_test_failed","service_stop","service_start","service_start_failed"]};
+const AL={acme_order:"Publik beställning",acme_issued:"Publikt utfärdat",acme_renewed:"Publikt förnyat",acme_renew_start:"Förnyelse startad",acme_failed:"Beställning misslyckades",acme_revoked:"Återkallat hos utfärdaren",acme_deleted:"Publikt borttaget",acme_cancel:"Beställning avbruten",acme_autorenew:"Automatisk förnyelse ändrad",acme_due:"Behöver förnyas",perm:"Rättigheter ändrade",perm_applied:"Rättigheter tillämpade",perm_pending:"Rättigheter väntar på sudo",service_reload:"Tjänst omläst",service_restart:"Tjänst omstartad",service_test_failed:"Konfigurationstest misslyckades",service_stop:"Tjänst pausad",service_start:"Tjänst startad igen",service_start_failed:"Tjänst kunde inte startas",acme_stopsvc:"Pausade tjänster ändrade",sshkey_generated:"SSH-nyckel skapad",sshkey_imported:"SSH-nyckel inklistrad",sshkey_deleted:"SSH-nyckel borttagen",hostkey_trusted:"Värdnyckel godkänd",dist_added:"Distributionskanal tillagd",dist_saved:"Distributionskanal ändrad",dist_deleted:"Distributionskanal borttagen",dist_ok:"Distribuerat",dist_failed:"Distribution misslyckades",login:"Inloggning",login_failed:"Misslyckad inloggning",logout:"Utloggning",issue:"Utfärdat",import:"Importerat",csr_new:"CSR skapad",csr_import:"CSR importerad",sign:"CSR signerad",revoke:"Återkallat",delete:"Raderat",purge:"Rensat från listan",csr_delete:"CSR raderad",delcrl:"CRL borttagen",p12:"PKCS#12 skapad",delp12:"PKCS#12 borttagen",crl:"CRL förnyad"};
+const LOGG={new:["issue","import","csr_new","csr_import","sign"],rev:["revoke"],del:["delete","purge","csr_delete","delp12","delcrl"],crl:["crl","delcrl"],p12:["p12","delp12"],auth:["login","login_failed","logout"],pub:["acme_order","acme_issued","acme_renewed","acme_renew_start","acme_failed","acme_revoked","acme_deleted","acme_cancel","acme_autorenew","acme_due","perm","perm_applied","perm_pending","acme_stopsvc"],svc:["service_reload","service_restart","service_test_failed","service_stop","service_start","service_start_failed"],dist:["dist_ok","dist_failed","dist_added","dist_saved","dist_deleted","sshkey_generated","sshkey_imported","sshkey_deleted","hostkey_trusted"]};
 const STAT={ok:"Giltiga",w:"Går ut snart",x:"Utgångna",r:"Återkallade",p:"Väntande CSR",d:"Raderade"};
 const SCOL={ok:"var(--ok)",w:"var(--warn)",x:"var(--exp)",r:"var(--bad)",p:"var(--csr)",d:"var(--gone)"};
 const FCOLS=["cert.pem","key.pem","req.csr","chain.pem","bundle.p12","crl.pem"];
@@ -2779,10 +3366,10 @@ const TR={
 /* public certificates */
 "Publika":"Public","Publika certifikat":"Public certificates","Status för publika certifikat":"Status of public certificates","Filtrera på domän eller utfärdare":"Filter by domain or issuer","Filtrera publika certifikat":"Filter public certificates","Nytt publikt certifikat":"New public certificate",
 "Certifikatet utfärdas av en publik utfärdare och godtas av webbläsare och enheter utan att du installerar någon egen rot. Domänerna måste finnas på internet. Publika certifikat fungerar som servercertifikat, inte som klientcertifikat.":"The certificate is issued by a public CA and is trusted by browsers and devices without installing your own root. The domains must exist on the internet. Public certificates work as server certificates, not as client certificates.",
-"Domännamn":"Domain names","t.ex. radius.example.se. Tryck Enter":"e.g. radius.example.com. Press Enter","Första namnet blir certifikatets namn. Wildcard, t.ex. *.example.se, kräver DNS-verifiering.":"The first name becomes the certificate name. A wildcard, e.g. *.example.com, requires DNS validation.",
+"Domännamn":"Domain names","t.ex. radius.example.se. Tryck Enter":"e.g. radius.example.com. Press Enter","Första namnet blir certifikatets namn. Wildcard, t.ex. *.example.se, kräver DNS-verifiering. IP-adresser kräver profilen shortlived och HTTP-verifiering.":"The first name becomes the certificate name. Wildcards, e.g. *.example.com, require DNS validation. IP addresses require the shortlived profile and HTTP validation.",
 "Verifiering av domänerna":"Domain validation","Verifiering":"Validation","Webroot":"Webroot","Mappen som webbservern delar ut som http://domän/ på port 80. Hanteraren behöver skrivrätt i .well-known/acme-challenge.":"The folder the web server serves as http://domain/ on port 80. The manager needs write access to .well-known/acme-challenge.",
 "Standard":"Default","Förnya automatiskt":"Renew automatically","Jag godkänner utfärdarens villkor":"I accept the CA's terms","Läs villkoren":"Read the terms","Beställ certifikat":"Order certificate","Beställer…":"Ordering…",
-"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","DNS via Loopia":"DNS via Loopia","Pausa under verifieringen":"Pause during validation","Pausas under verifiering":"Paused during validation","Inga":"None","Pausa tjänster under verifiering":"Pause services during validation","Spara":"Save","Inställningen har sparats.":"The setting has been saved.","Att pausa tjänsterna under verifieringen kräver root-behörighet.":"Pausing the services during validation requires root privileges.","Tjänst pausad":"Service paused","Tjänst startad igen":"Service started again","Tjänst kunde inte startas":"Service could not be started","Pausade tjänster ändrade":"Paused services changed","Gäller bara HTTP-verifiering med den inbyggda svararen":"Only applies to HTTP validation with the built-in responder","Sudo-lösenord krävs":"Sudo password required","Lösenordet skickas bara till sudo för den här åtgärden och sparas inte.":"The password is only passed to sudo for this action and is not stored.","Fortsätt":"Continue","Tjänster":"Services","Läs om eller starta om tjänster som använder certifikaten. Konfigurationen testas först, och tjänsten lämnas orörd om testet misslyckas.":"Reload or restart services that use the certificates. The configuration is tested first, and the service is left untouched if the test fails.","Aktiv":"Active","Stoppad":"Stopped","Fel":"Failed","Startar":"Starting","Läser om":"Reloading","Stoppas":"Stopping","systemctl saknas":"systemctl missing","Finns inte":"Not installed","Läs om":"Reload","Starta om":"Restart","Inga tjänster är inställda i SERVICES.":"No services are configured in SERVICES.","Läser status…":"Reading status…","Rättigheter väntar":"Permissions pending","Ägare och rättigheter":"Owner and permissions","Tillämpas direkt och igen efter varje förnyelse. Tomma fält för ägare och grupp lämnar dem oförändrade. Ändringar som kräver root frågar efter sudo-lösenord.":"Applied right away and again after every renewal. Empty owner and group fields leave them unchanged. Changes that need root ask for the sudo password.","Rättigheterna är inte tillämpade, eftersom det kräver sudo. Tillämpa dem nu.":"The permissions have not been applied because that requires sudo. Apply them now.","Certifikat och kedja":"Certificate and chain","Ägare":"Owner","Grupp":"Group","Rättigheter":"Permissions","oförändrad":"unchanged","Hanteraren kan inte läsa nyckeln med nuvarande inställning, så PKCS#12 kan inte skapas. Förnyelse fungerar ändå.":"The manager can't read the key with the current setting, so PKCS#12 can't be created. Renewal still works.","Spara och tillämpa":"Save and apply","Tillämpa nu":"Apply now","Göra nyckeln läsbar för alla?":"Make the key readable by everyone?","Spara ändå":"Save anyway","Att ändra ägare för filerna kräver root-behörighet.":"Changing the owner of the files requires root privileges.","Tjänster: läs om eller starta om":"Services: reload or restart","Nyckeln ägs av freerad, så FreeRADIUS kan läsa den.":"The key is owned by freerad, so FreeRADIUS can read it.","Fel sudo-lösenord":"Wrong sudo password","Hanteraren kan inte läsa nyckeln med nuvarande ägare och rättigheter, så PKCS#12 kan inte skapas":"The manager can't read the key with the current owner and permissions, so PKCS#12 can't be created","sudo är inte installerat. Kör hanteraren som root eller installera sudo.":"sudo is not installed. Run the manager as root or install sudo.","Okänd tjänst":"Unknown service","Åtgärden finns inte för den här tjänsten":"That action isn't available for this service","systemctl finns inte på den här datorn":"systemctl is not available on this computer","Filerna får inte vara skrivbara för alla":"The files must not be writable by everyone","Ogiltiga rättigheter":"Invalid permissions","Rättigheter ändrade":"Permissions changed","Rättigheter tillämpade":"Permissions applied","Rättigheter väntar på sudo":"Permissions waiting for sudo","Tjänst omläst":"Service reloaded","Tjänst omstartad":"Service restarted","Konfigurationstest misslyckades":"Configuration test failed","sudo krävs":"sudo required","Sökvägar på servern":"Paths on the server","Mapp":"Folder","Nyckel":"Key","Certifikat":"Certificate","Symbolisk länk":"Symbolic link","Tjänst":"Service","Skapa länkarna":"Create the links","I server-blocket":"In the server block","I VirtualHost-blocket":"In the VirtualHost block","I mods-available/eap, under tls-config tls-common":"In mods-available/eap, under tls-config tls-common","Efter varje förnyelse":"After each renewal","Kopiera kommandona":"Copy the commands","Kopiera konfigurationen":"Copy the configuration","Kopiera kommandot":"Copy the command","Kontrollera att freerad kan läsa nyckeln":"Check that freerad can read the key","Kopiera sökvägen":"Copy the path","Sökvägen kopierades.":"Path copied.","Filerna skrivs om på samma sökväg vid varje förnyelse, så länkarna pekar alltid på det aktuella certifikatet. Tjänsten behöver läsas om efter förnyelsen för att börja använda det.":"The files are rewritten at the same path on every renewal, so the links always point to the current certificate. The service needs to be reloaded after renewal to start using it.","Automatiskt via Loopias API. Fungerar för wildcard.":"Automatic via the Loopia API. Works for wildcards.","Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":"Set LOOPIA_API_USER and LOOPIA_API_PASSWORD at the top of the file","LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen":"LOOPIA_API_USER and LOOPIA_API_PASSWORD are missing at the top of the file","Loopia: oväntat svar från API:t":"Loopia: unexpected response from the API","Loopia: för många anrop, försök igen om en stund":"Loopia: too many requests, try again in a while","Loopia: ogiltiga uppgifter":"Loopia: invalid data","Loopia: okänt fel":"Loopia: unknown error","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
+"DNS manuellt":"DNS, manual","DNS via Cloudflare":"DNS via Cloudflare","DNS via Loopia":"DNS via Loopia","Distributionskanal":"Distribution channel","Namn (valfritt)":"Name (optional)","t.ex. Webbserver 2":"e.g. Web server 2","Värd":"Host","Port":"Port","Användare":"User","SSH-nyckel":"SSH key","Hantera SSH-nycklar":"Manage SSH keys","Metod":"Method","Målmapp":"Target folder","Absolut sökväg, eller relativ till användarens hemkatalog.":"Absolute path, or relative to the user's home folder.","Filer och namn på målservern":"Files and names on the target server","Rättigheter för certifikat":"Certificate permissions","Rättigheter för nyckel":"Key permissions","Ägare (valfritt)":"Owner (optional)","Kräver sudo eller root på målservern.":"Requires sudo or root on the target server.","Skriv med sudo":"Write with sudo","Kräver en sudo-regel utan lösenord för användaren.":"Requires a sudo rule without password for the user.","Kommando efteråt (valfritt)":"Command afterwards (optional)","t.ex. sudo systemctl reload nginx":"e.g. sudo systemctl reload nginx","Körs på målservern efter kopieringen.":"Runs on the target server after copying.","Schema":"Schedule","Av":"Off","Varje timme":"Every hour","Varje dag":"Every day","Varje vecka":"Every week","Tid":"Time","måndag":"Monday","tisdag":"Tuesday","onsdag":"Wednesday","torsdag":"Thursday","fredag":"Friday","lördag":"Saturday","söndag":"Sunday","Skicka automatiskt efter utfärdande och förnyelse":"Send automatically after issue and renewal","Schemalagda körningar bara när certifikatet har ändrats sedan förra lyckade distributionen":"Scheduled runs only when the certificate changed since the last successful distribution","Kanalen är aktiv":"The channel is active","Testa anslutning":"Test connection","SSH-nycklar och distribution":"SSH keys and distribution","Hanteraren loggar in på målservrarna med en SSH-nyckel utan lösenord. Lägg in den publika nyckeln i ~/.ssh/authorized_keys hos användaren på varje målserver.":"The manager signs in to the target servers with an SSH key without passphrase. Add the public key to ~/.ssh/authorized_keys for the user on each target server.","Ny nyckel":"New key","t.ex. Distribution":"e.g. Distribution","Klistra in en befintlig privat nyckel i stället":"Paste an existing private key instead","Nyckeln får inte ha lösenfras. Den sparas med rättigheten 600 och visas aldrig igen.":"The key must not have a passphrase. It is stored with mode 600 and never shown again.","Skapa nyckel":"Create key","Alla distributionskanaler":"All distribution channels","Certifikat med kedja (fullchain)":"Certificate with chain (fullchain)","Privat nyckel":"Private key","Utfärdarkedja":"Issuer chain","Inget schema":"No schedule","Läser distributionskanaler…":"Loading distribution channels…","Avstängd":"Disabled","Aldrig skickad":"Never sent","Misslyckades":"Failed","Ny version att skicka":"New version to send","Uppdaterad":"Up to date","SSH med sudo":"SSH with sudo","efter förnyelse":"after renewal","Skicka certifikatets filer till andra servrar över SSH. Lägg till en kanal per målserver.":"Send the certificate's files to other servers over SSH. Add one channel per target server.","Inga distributionskanaler än.":"No distribution channels yet.","Lägg till kanal":"Add channel","Skapa SSH-nyckel först":"Create an SSH key first","Distribuera nu":"Distribute now","Testa":"Test","Redigera":"Edit","Filerna som redan finns på målservern ligger kvar.":"Files already on the target server are left in place.","Kanalen togs bort.":"The channel was removed.","Skickar…":"Sending…","Testar anslutningen…":"Testing the connection…","Godkänn ny värdnyckel":"Approve new host key","Godkänn":"Approve","Värdnyckeln godkändes inte.":"The host key was not approved.","Redigera distributionskanal":"Edit distribution channel","Ny distributionskanal":"New distribution channel","Ingen nyckel. Skapa en först":"No key. Create one first","inklistrad":"pasted","skapad här":"created here","Den publika nyckeln kopierades.":"The public key was copied.","Kopiera den publika nyckeln":"Copy the public key","Inga SSH-nycklar än.":"No SSH keys yet.","Inga kanaler än. Lägg till dem under fliken Distribution på ett certifikat.":"No channels yet. Add them under the Distribution tab of a certificate.","Den privata nyckeln raderas här. Ta också bort raden i authorized_keys på målservrarna.":"The private key is deleted here. Also remove the line from authorized_keys on the target servers.","Nyckeln togs bort.":"The key was removed.","Distribution":"Distribution","Filerna skrivs till en temporär fil och byts in, så tjänster aldrig läser en halv fil. Mappen skapas om den saknas, och sudo kan användas för mappar som ägs av root.":"The files are written to a temporary file and swapped in, so services never read half a file. The folder is created if missing, and sudo can be used for folders owned by root.","Kopierar med scp som användaren. Fungerar även för konton som bara får använda scp. Filerna behåller sina rättigheter härifrån, och mappen måste finnas.":"Copies with scp as the user. Also works for accounts limited to scp. The files keep their permissions from here, and the folder must exist.","Minuten används, till exempel 03:15 = varje timme kvart över.":"The minute is used, e.g. 03:15 = every hour at quarter past.","manuellt":"manually","schemalagt":"scheduled","SSH-nyckel skapad":"SSH key created","SSH-nyckel inklistrad":"SSH key pasted","SSH-nyckel borttagen":"SSH key removed","Värdnyckel godkänd":"Host key approved","Distributionskanal tillagd":"Distribution channel added","Distributionskanal ändrad":"Distribution channel changed","Distributionskanal borttagen":"Distribution channel removed","Distribuerat":"Distributed","Distribution misslyckades":"Distribution failed","ssh-keygen saknas. Installera paketet openssh-client":"ssh-keygen is missing. Install the openssh-client package","Det där ser inte ut som en privat SSH-nyckel":"That doesn't look like a private SSH key","Nyckeln är skyddad med en lösenfras. Ta bort lösenfrasen (ssh-keygen -p) eller skapa en ny nyckel här":"The key is protected with a passphrase. Remove the passphrase (ssh-keygen -p) or create a new key here","Kunde inte läsa den publika nyckeln":"Could not read the public key","Okänd nyckel":"Unknown key","ssh-keyscan saknas. Installera paketet openssh-client":"ssh-keyscan is missing. Install the openssh-client package","Värdnyckeln har ändrats sedan den visades. Testa anslutningen igen":"The host key changed since it was shown. Test the connection again","Ogiltigt certifikat":"Invalid certificate","Certifikatet finns inte längre":"The certificate no longer exists","Ogiltig värd":"Invalid host","Ogiltig port":"Invalid port","Ogiltigt användarnamn":"Invalid user name","Välj en SSH-nyckel":"Choose an SSH key","Ogiltig målmapp. Använd bokstäver, siffror och . _ - / +":"Invalid target folder. Use letters, digits and . _ - / +","Välj minst en fil att skicka":"Choose at least one file to send","Två filer har samma namn på målservern":"Two files have the same name on the target server","Rättigheterna ska vara tre siffror 0–7 och inte skrivbara för alla":"Permissions must be three digits 0–7 and not writable by everyone","Ägare anges som användare, användare:grupp eller :grupp":"Enter the owner as user, user:group or :group","Kommandot efteråt ska vara en rad och högst 500 tecken":"The command afterwards must be one line of at most 500 characters","Ange tiden som TT:MM":"Enter the time as HH:MM","Okänd kanal":"Unknown channel","SSH vägrar använda nyckelfilen eftersom rättigheterna är för öppna":"SSH refuses the key file because its permissions are too open","ssh saknas. Installera paketet openssh-client":"ssh is missing. Install the openssh-client package","scp saknas. Installera paketet openssh-client":"scp is missing. Install the openssh-client package","Certifikatet har inga filer att skicka":"The certificate has no files to send","Certifikatet är återkallat och skickas inte ut":"The certificate is revoked and is not sent out","PKCS#12-filen finns inte. Skapa den under Åtgärder först":"The PKCS#12 file doesn't exist. Create it under Actions first","Certifikatet har ingen privat nyckel här":"The certificate has no private key here","Certifikatet har ingen utfärdarkedja":"The certificate has no issuer chain","Distributionen pågår redan":"The distribution is already running","Oförändrat sedan förra distributionen":"Unchanged since the last distribution","sudo utan lösenord fungerar":"sudo without password works","IP-adresser kräver HTTP-verifiering":"IP addresses require HTTP validation","Certifikat med IP-adress gäller i ungefär 6 dagar och förnyas automatiskt.":"Certificates with an IP address are valid for about 6 days and renew automatically.","Utfärdaren erbjuder ingen profil för IP-adresser. Ta bort IP-adressen eller välj en annan utfärdare.":"The CA offers no profile for IP addresses. Remove the IP address or choose another CA.","IP-adresser kräver profilen shortlived. Välj den under Profil.":"IP addresses require the shortlived profile. Choose it under Profile.","Pausa under verifieringen":"Pause during validation","Pausas under verifiering":"Paused during validation","Inga":"None","Pausa tjänster under verifiering":"Pause services during validation","Spara":"Save","Inställningen har sparats.":"The setting has been saved.","Att pausa tjänsterna under verifieringen kräver root-behörighet.":"Pausing the services during validation requires root privileges.","Tjänst pausad":"Service paused","Tjänst startad igen":"Service started again","Tjänst kunde inte startas":"Service could not be started","Pausade tjänster ändrade":"Paused services changed","Gäller bara HTTP-verifiering med den inbyggda svararen":"Only applies to HTTP validation with the built-in responder","Sudo-lösenord krävs":"Sudo password required","Lösenordet skickas bara till sudo för den här åtgärden och sparas inte.":"The password is only passed to sudo for this action and is not stored.","Fortsätt":"Continue","Tjänster":"Services","Läs om eller starta om tjänster som använder certifikaten. Konfigurationen testas först, och tjänsten lämnas orörd om testet misslyckas.":"Reload or restart services that use the certificates. The configuration is tested first, and the service is left untouched if the test fails.","Aktiv":"Active","Stoppad":"Stopped","Fel":"Failed","Startar":"Starting","Läser om":"Reloading","Stoppas":"Stopping","systemctl saknas":"systemctl missing","Finns inte":"Not installed","Läs om":"Reload","Starta om":"Restart","Inga tjänster är inställda i SERVICES.":"No services are configured in SERVICES.","Läser status…":"Reading status…","Rättigheter väntar":"Permissions pending","Ägare och rättigheter":"Owner and permissions","Tillämpas direkt och igen efter varje förnyelse. Tomma fält för ägare och grupp lämnar dem oförändrade. Ändringar som kräver root frågar efter sudo-lösenord.":"Applied right away and again after every renewal. Empty owner and group fields leave them unchanged. Changes that need root ask for the sudo password.","Rättigheterna är inte tillämpade, eftersom det kräver sudo. Tillämpa dem nu.":"The permissions have not been applied because that requires sudo. Apply them now.","Certifikat och kedja":"Certificate and chain","Ägare":"Owner","Grupp":"Group","Rättigheter":"Permissions","oförändrad":"unchanged","Hanteraren kan inte läsa nyckeln med nuvarande inställning, så PKCS#12 kan inte skapas. Förnyelse fungerar ändå.":"The manager can't read the key with the current setting, so PKCS#12 can't be created. Renewal still works.","Spara och tillämpa":"Save and apply","Tillämpa nu":"Apply now","Göra nyckeln läsbar för alla?":"Make the key readable by everyone?","Spara ändå":"Save anyway","Att ändra ägare för filerna kräver root-behörighet.":"Changing the owner of the files requires root privileges.","Tjänster: läs om eller starta om":"Services: reload or restart","Nyckeln ägs av freerad, så FreeRADIUS kan läsa den.":"The key is owned by freerad, so FreeRADIUS can read it.","Fel sudo-lösenord":"Wrong sudo password","Hanteraren kan inte läsa nyckeln med nuvarande ägare och rättigheter, så PKCS#12 kan inte skapas":"The manager can't read the key with the current owner and permissions, so PKCS#12 can't be created","sudo är inte installerat. Kör hanteraren som root eller installera sudo.":"sudo is not installed. Run the manager as root or install sudo.","Okänd tjänst":"Unknown service","Åtgärden finns inte för den här tjänsten":"That action isn't available for this service","systemctl finns inte på den här datorn":"systemctl is not available on this computer","Filerna får inte vara skrivbara för alla":"The files must not be writable by everyone","Ogiltiga rättigheter":"Invalid permissions","Rättigheter ändrade":"Permissions changed","Rättigheter tillämpade":"Permissions applied","Rättigheter väntar på sudo":"Permissions waiting for sudo","Tjänst omläst":"Service reloaded","Tjänst omstartad":"Service restarted","Konfigurationstest misslyckades":"Configuration test failed","sudo krävs":"sudo required","Sökvägar på servern":"Paths on the server","Mapp":"Folder","Nyckel":"Key","Certifikat":"Certificate","Symbolisk länk":"Symbolic link","Tjänst":"Service","Skapa länkarna":"Create the links","I server-blocket":"In the server block","I VirtualHost-blocket":"In the VirtualHost block","I mods-available/eap, under tls-config tls-common":"In mods-available/eap, under tls-config tls-common","Efter varje förnyelse":"After each renewal","Kopiera kommandona":"Copy the commands","Kopiera konfigurationen":"Copy the configuration","Kopiera kommandot":"Copy the command","Kontrollera att freerad kan läsa nyckeln":"Check that freerad can read the key","Kopiera sökvägen":"Copy the path","Sökvägen kopierades.":"Path copied.","Filerna skrivs om på samma sökväg vid varje förnyelse, så länkarna pekar alltid på det aktuella certifikatet. Tjänsten behöver läsas om efter förnyelsen för att börja använda det.":"The files are rewritten at the same path on every renewal, so the links always point to the current certificate. The service needs to be reloaded after renewal to start using it.","Automatiskt via Loopias API. Fungerar för wildcard.":"Automatic via the Loopia API. Works for wildcards.","Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":"Set LOOPIA_API_USER and LOOPIA_API_PASSWORD at the top of the file","LOOPIA_API_USER och LOOPIA_API_PASSWORD saknas överst i filen":"LOOPIA_API_USER and LOOPIA_API_PASSWORD are missing at the top of the file","Loopia: oväntat svar från API:t":"Loopia: unexpected response from the API","Loopia: för många anrop, försök igen om en stund":"Loopia: too many requests, try again in a while","Loopia: ogiltiga uppgifter":"Loopia: invalid data","Loopia: okänt fel":"Loopia: unknown error","HTTP via webroot":"HTTP via webroot","HTTP på port 80":"HTTP on port 80",
 "Du lägger in en TXT-post själv. Fungerar för wildcard.":"You add a TXT record yourself. Works for wildcards.","Automatiskt via Cloudflares API. Fungerar för wildcard.":"Automatic via the Cloudflare API. Works for wildcards.","Filer läggs i en mapp som din webbserver delar ut på port 80.":"Files are placed in a folder your web server serves on port 80.","Hanteraren svarar själv på port 80 under verifieringen.":"The manager answers on port 80 itself during validation.",
 "Väntar på DNS":"Awaiting DNS","Beställer":"Ordering","Verifierar":"Validating","Utfärdar":"Issuing","Misslyckades":"Failed","Avbruten":"Cancelled","Förnyelse misslyckades":"Renewal failed","Behöver förnyas":"Needs renewal","Pågår":"In progress","Fel eller återkallade":"Failed or revoked",
 "Väntar på dig, behöver förnyas eller har fel":"Waiting for you, needs renewal or has errors","Förnyas automatiskt":"Renews automatically","Auto":"Auto","Test":"Test","Publikt certifikat":"Public certificate","Publikt":"Public",
@@ -2849,6 +3436,28 @@ const TRP=[
  [/^(.+) kunde inte pausas: sudo kräver lösenord\. Förnya från panelen eller kör hanteraren som root$/,"$1 could not be paused: sudo requires a password. Renew from the panel or run the manager as root"],
  [/^(.+) kunde inte pausas: (.+)$/,"$1 could not be paused: $2"],[/^(.+) kunde inte startas igen: (.+)$/,"$1 could not be started again: $2"],
  [/^HTTP på port (\d+)$/,"HTTP on port $1"],[/^Hanteraren svarar själv på port (\d+) under verifieringen\.$/,"The manager answers on port $1 itself during validation."],
+ [/^Profilen (\S+) valdes eftersom certifikatet innehåller en IP-adress\. Certifikatet gäller i ungefär 6 dagar och förnyas automatiskt\.$/,"The $1 profile was chosen because the certificate contains an IP address. The certificate is valid for about 6 days and renews automatically."],
+ [/^IP-adressen (\S+) kan bara verifieras med HTTP, inte DNS$/,"The IP address $1 can only be validated over HTTP, not DNS"],[/^IP-adressen (\S+) kräver profilen shortlived$/,"The IP address $1 requires the shortlived profile"],
+ [/^(\S+) är inte en publik IP-adress\. Publika utfärdare kan bara verifiera adresser som nås från internet$/,"$1 is not a public IP address. Public CAs can only validate addresses reachable from the internet"],
+ [/^Varje timme, minut (\d+)$/,"Every hour at minute $1"],[/^Varje dag kl\. (.+)$/,"Every day at $1"],[/^Varje (måndag|tisdag|onsdag|torsdag|fredag|lördag|söndag) kl\. (.+)$/,r=>"Every "+TR[r[1]]+" at "+r[2]],
+ [/^senast skickad (.+)$/,"last sent $1"],[/^nästa (.+)$/,"next $1"],[/^(.+) saknas på den här datorn\. Installera paketet openssh-client\.$/,"$1 missing on this computer. Install the openssh-client package."],
+ [/^Ta bort kanalen till (.+)\?$/,"Remove the channel to $1?"],[/^Skickat till (.+)\.$/,"Sent to $1."],[/^Värdnyckeln för (.+) har ändrats$/,"The host key for $1 has changed"],
+ [/^Godkänn bara om du vet att servern har installerats om eller fått nya nycklar\. Annars kan någon försöka avlyssna anslutningen\. Ny nyckel: (.+)$/,"Only approve if you know the server was reinstalled or got new keys. Otherwise someone may be trying to intercept the connection. New key: $1"],
+ [/^Godkänn värdnyckel för (.+)\?$/,"Approve the host key for $1?"],[/^Hanteraren har inte anslutit till (.+?) förut\. Jämför fingeravtrycket med servern \(ssh-keygen -lf \/etc\/ssh\/ssh_host_ed25519_key\.pub\)\. (.+)$/,"The manager hasn't connected to $1 before. Compare the fingerprint with the server (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub). $2"],
+ [/^Skickar filerna för (.+) till en annan server över SSH\.$/,"Sends the files for $1 to another server over SSH."],[/^Kanalen till (.+) sparades\.$/,"The channel to $1 was saved."],[/^Ta bort nyckeln (.+)\?$/,"Remove the key $1?"],
+ [/^Nyckeln (.+) skapades\. Kopiera den publika nyckeln till målservern\.$/,"The key $1 was created. Copy the public key to the target server."],
+ [/^Nyckeln kunde inte läsas: (.+)$/,"The key could not be read: $1"],[/^ssh-keygen misslyckades: (.+)$/,"ssh-keygen failed: $1"],[/^Nyckeln används av (\d+) distributionskanal\(er\)\. Byt nyckel i dem först$/,"The key is used by $1 distribution channel(s). Change their key first"],
+ [/^Kunde inte hämta värdnyckeln från (.+?)\. Kontrollera adress, port och brandvägg$/,"Could not fetch the host key from $1. Check address, port and firewall"],[/^Kunde inte hämta värdnyckeln från (\S+): (.+)$/,"Could not fetch the host key from $1: $2"],
+ [/^Ogiltigt filnamn: (.+)$/,"Invalid file name: $1"],[/^Värdnyckeln för (.+) har ändrats\. Testa anslutningen och godkänn den nya nyckeln om ändringen är väntad$/,"The host key for $1 has changed. Test the connection and approve the new key if the change is expected"],
+ [/^Värdnyckeln för (.+) är inte godkänd\. Testa anslutningen för att se och godkänna den$/,"The host key for $1 is not approved. Test the connection to see and approve it"],
+ [/^Inloggningen nekades för (.+)\. Lägg in den publika nyckeln i ~\/\.ssh\/authorized_keys hos (.+)$/,"Sign-in was refused for $1. Add the public key to ~/.ssh/authorized_keys for $2"],
+ [/^sudo på (.+) kräver lösenord\. Lägg in en NOPASSWD-regel för (.+) eller använd en mapp användaren får skriva i$/,"sudo on $1 requires a password. Add a NOPASSWD rule for $2 or use a folder the user can write to"],
+ [/^Kunde inte ansluta till (\S+): (.+)$/,"Could not connect to $1: $2"],[/^Kopieringen av (.+?) misslyckades(?:: ([\s\S]*))?$/,r=>"Copying "+r[1]+" failed"+(r[2]?": "+r[2]:"")],[/^Skrivningen av (.+?) misslyckades(?:: ([\s\S]*))?$/,r=>"Writing "+r[1]+" failed"+(r[2]?": "+r[2]:"")],
+ [/^Kommandot efteråt misslyckades(?:: ([\s\S]*))?$/,r=>"The command afterwards failed"+(r[1]?": "+r[1]:"")],[/^Inloggningen misslyckades(?:: ([\s\S]*))?$/,r=>"Sign-in failed"+(r[1]?": "+r[1]:"")],[/^(.+) misslyckades \(slutkod (\d+)\)$/,"$1 failed (exit code $2)"],
+ [/^Hanteraren kan inte läsa (.+) med nuvarande ägare och rättigheter$/,"The manager can't read $1 with the current owner and permissions"],[/^(\S+\.pem) saknas$/,"$1 is missing"],
+ [/^Inloggad som (.+) på (.+)$/,"Signed in as $1 on $2"],[/^(.+) finns och är skrivbar$/,"$1 exists and is writable"],[/^(.+) finns men är inte skrivbar för (.+?)\. Använd SSH-metoden med sudo eller en annan mapp$/,"$1 exists but is not writable for $2. Use the SSH method with sudo or another folder"],
+ [/^(.+) finns men är inte skrivbar för (.+)$/,"$1 exists but is not writable for $2"],[/^(.+) finns inte och skapas vid första distributionen$/,"$1 doesn't exist and is created at the first distribution"],[/^(.+) finns inte\. Skapa mappen eller använd SSH-metoden$/,"$1 doesn't exist. Create the folder or use the SSH method"],
+ [/^sudo kräver lösenord för (.+)\. Lägg in en NOPASSWD-regel$/,"sudo requires a password for $1. Add a NOPASSWD rule"],[/^Kommando: (.+)$/,"Command: $1"],
  [/^Kunde inte skriva till (.+?): (.+)$/,"Could not write to $1: $2"],[/^Hittade ingen Cloudflare-zon för (.+)\. Kontrollera att token har åtkomst till zonen$/,"No Cloudflare zone was found for $1. Check that the token has access to the zone"],
  [/^TXT-posterna syntes inte i DNS inom (\d+) sekunder$/,"The TXT records did not appear in DNS within $1 seconds"],[/^Utfärdaren svarade inte i tid \((verifiering|utfärdande)\)$/,r=>"The CA did not respond in time ("+(r[1]==="verifiering"?"validation":"issuance")+")"],
  [/^Verifieringen av (.+?) misslyckades: (.+)$/,"Validation of $1 failed: $2"],[/^Beställningen blev (\S+): (.*)$/,"The order became $1: $2"],
@@ -3010,6 +3619,86 @@ async function svcDo(id,a){const x=(PUBD.services||[]).find(v=>v.id===id)||SVC.f
  catch(e){if(!e.auth)toast(e.message,"bad")}
  $$(`[data-svc="${id}"]`).forEach(b=>b.disabled=false);if($("#dSvc").open)svcLoad()}
 document.addEventListener("click",e=>{const b=e.target.closest("[data-svc]");if(b&&!b.disabled)svcDo(b.dataset.svc,b.dataset.sact)});
+
+let DISTD={channels:[],keys:[],tools:{}},distEdit=null,distRef="";
+const DFK=[["fullchain","Certifikat med kedja (fullchain)"],["cert","Certifikat"],["key","Privat nyckel"],["chain","Utfärdarkedja"],["p12","PKCS#12"]];
+const DSCH={off:"Inget schema",hourly:"Varje timme",daily:"Varje dag",weekly:"Varje vecka"},DDAY={mon:"måndag",tue:"tisdag",wed:"onsdag",thu:"torsdag",fri:"fredag",sat:"lördag",sun:"söndag"};
+function distBox(ref){return `<div class="distbox" data-ref="${esc(ref)}"><p class="muted">Läser distributionskanaler…</p></div>`}
+const distEl=()=>view==="public"?$("#pdetail .distbox"):$("#detail .distbox");
+function distBase(ref){if(ref.startsWith("pub:")){const m=pitem(ref.slice(4));return ((m&&m.domains[0])||ref.slice(4)).replace(/^\*\./,"wildcard.")}const i=item(ref.slice(5));return ((i&&i.cn)||ref.slice(5)).toLowerCase().replace(/[^a-z0-9.+@=_-]+/g,"-").replace(/^-+|-+$/g,"")||"cert"}
+function distIsCA(ref){if(!ref.startsWith("priv:"))return false;const i=item(ref.slice(5));return !!(i&&(i.kind==="root"||i.kind==="sub"))}
+function schText(c){const s=c.schedule||{};if(s.type==="hourly")return "Varje timme, minut "+(s.time||"00:00").slice(3);if(s.type==="daily")return "Varje dag kl. "+s.time;if(s.type==="weekly")return "Varje "+DDAY[s.day||"mon"]+" kl. "+s.time;return DSCH.off}
+function distCard(c){const st=!c.enabled?["Avstängd","d"]:!c.lastRun?["Aldrig skickad","d"]:!c.lastOk?["Misslyckades","r"]:c.changed?["Ny version att skicka","w"]:["Uppdaterad","ok"];
+ const fl=Object.entries(c.files||{}).map(([k,v])=>esc(v)).join(", ");
+ return `<div class="dch" data-ch="${c.id}"><div class="dt"><b>${esc(c.name||c.host)}</b><span class="pill s-${st[1]}">${st[0]}</span></div><div class="tg">${esc(c.target)}</div>
+ <div class="dm"><span>${c.method==="scp"?"SCP":"SSH"+(c.sudo?" med sudo":"")}</span><span>${fl}</span><span>${esc(schText(c))}</span>${c.onChange?"<span>efter förnyelse</span>":""}${c.lastOkAt?`<span>senast skickad ${fmt(c.lastOkAt)}</span>`:""}${c.nextRun&&c.enabled&&(c.schedule||{}).type!=="off"?`<span>nästa ${fmt(c.nextRun)}</span>`:""}</div>
+ ${c.lastError&&!c.lastOk?`<div class="derr">${esc(c.lastError)}</div>`:""}<div class="dres"></div>
+ <div class="arow"><button class="btn pri sm" type="button" data-dact="run">${ic("upload")}Distribuera nu</button><button class="btn sm" type="button" data-dact="test">Testa</button><button class="btn sm" type="button" data-dact="edit">Redigera</button><button class="btn sm ghost danger" type="button" data-dact="del">${ic("trash")}Ta bort</button></div></div>`}
+async function distLoad(){const b=distEl();if(!b)return;const ref=b.dataset.ref;distRef=ref;
+ try{DISTD=await api("/api/dist?cert="+encodeURIComponent(ref))}catch(e){if(!e.auth)b.innerHTML=`<p class="muted">${esc(e.message)}</p>`;return}
+ const box=distEl();if(!box||box.dataset.ref!==ref)return;
+ const miss=Object.entries(DISTD.tools||{}).filter(([k,v])=>!v).map(([k])=>({ssh:"ssh",scp:"scp",keygen:"ssh-keygen",keyscan:"ssh-keyscan"}[k]));
+ let h=`<p class="muted" style="margin:0 0 12px">Skicka certifikatets filer till andra servrar över SSH. Lägg till en kanal per målserver.</p>`;
+ if(miss.length)h+=`<div class="warnbox" style="margin:0 0 12px">${esc(miss.join(", "))} saknas på den här datorn. Installera paketet openssh-client.</div>`;
+ h+=DISTD.channels.map(distCard).join("")||`<p class="muted">Inga distributionskanaler än.</p>`;
+ h+=`<div class="arow" style="margin-top:6px"><button class="btn dadd" type="button">${ic("plus")}Lägg till kanal</button>${DISTD.keys.length?"":`<button class="btn ghost dmk2" type="button">Skapa SSH-nyckel först</button>`}</div>`;
+ box.innerHTML=h;
+ box.querySelector(".dadd").onclick=()=>distOpen(null);const mk=box.querySelector(".dmk2");if(mk)mk.onclick=()=>openKeys()}
+document.addEventListener("click",async e=>{const b=e.target.closest("[data-dact]");if(!b)return;const card=b.closest("[data-ch]"),id=card.dataset.ch,c=DISTD.channels.find(x=>x.id===id);if(!c)return;
+ const a=b.dataset.dact;
+ if(a==="edit")return distOpen(c);
+ if(a==="del"){if(await ask({title:"Ta bort kanalen till "+c.target+"?",body:"Filerna som redan finns på målservern ligger kvar.",ok:"Ta bort",danger:true})){try{await api("/api/dist/delete",{id});toast("Kanalen togs bort.");distLoad()}catch(x){if(!x.auth)toast(x.message,"bad")}}return}
+ if(a==="test")return distTest({id},card.querySelector(".dres"));
+ if(a==="run"){b.disabled=true;const t0=b.innerHTML;b.textContent="Skickar…";
+  try{const r=await api("/api/dist/run",{id});if(r.ok)toast("Skickat till "+c.target+".");else toast(r.error,"bad")}catch(x){if(!x.auth)toast(x.message,"bad")}
+  b.disabled=false;b.innerHTML=t0;distLoad();try{D.audit=(await api("/api/audit")).items;renderLog()}catch(x){}}});
+async function distTest(body,out){out.innerHTML='<span class="muted">Testar anslutningen…</span>';
+ try{let r=await api("/api/dist/test",body);
+  if(r.needTrust){const fps=r.keys.map(k=>k.type+" "+k.fp).join(" · ");
+   const yes=await ask(r.changed?{title:"Värdnyckeln för "+r.host+" har ändrats",body:"Godkänn bara om du vet att servern har installerats om eller fått nya nycklar. Annars kan någon försöka avlyssna anslutningen. Ny nyckel: "+fps,ok:"Godkänn ny värdnyckel",danger:true}:{title:"Godkänn värdnyckel för "+r.host+"?",body:"Hanteraren har inte anslutit till "+r.host+" förut. Jämför fingeravtrycket med servern (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub). "+fps,ok:"Godkänn"});
+   if(!yes){out.innerHTML='<span class="muted">Värdnyckeln godkändes inte.</span>';return}
+   await api("/api/dist/trust",{host:r.host,port:r.port,fps:r.keys.map(k=>k.fp)});r=await api("/api/dist/test",body)}
+  out.innerHTML=(r.checks||[]).map(([k,t])=>`<div class="${k==="ok"?"ok":"bad"}"><span aria-hidden="true">${k==="ok"?"✓":"✗"}</span> <span>${esc(t)}</span></div>`).join("")}
+ catch(x){if(!x.auth)out.innerHTML=`<div class="bad"><span aria-hidden="true">✗</span> <span>${esc(x.message)}</span></div>`}}
+function distForm(){const files={};$$("#dfiles [data-df]").forEach(cb=>{if(cb.checked)files[cb.dataset.df]=$("#dfn_"+cb.dataset.df).value.trim()});
+ return {id:distEdit?distEdit.id:"",cert:distRef,name:$("#dn").value.trim(),host:$("#dhost").value.trim(),port:+$("#dport").value||22,user:$("#duser").value.trim(),key:$("#dkey").value,
+  method:$("#dmeth [aria-pressed=true]").dataset.dm,dir:$("#ddir").value.trim(),files,modes:{cert:$("#dmc").value.trim(),key:$("#dmk").value.trim()},owner:$("#downer").value.trim(),sudo:$("#dsudo").checked,
+  post:$("#dpost").value.trim(),schedule:{type:$("#dsch").value,time:$("#dtime").value||"03:15",day:$("#dday").value},onChange:$("#donch").checked,onlyChanged:$("#donly").checked,enabled:$("#den").checked}}
+function distMeth(m){$$("#dmeth [data-dm]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.dm===m));$$("#dDist .dsshonly").forEach(x=>x.hidden=m!=="ssh");
+ $("#dmethH").textContent=m==="ssh"?"Filerna skrivs till en temporär fil och byts in, så tjänster aldrig läser en halv fil. Mappen skapas om den saknas, och sudo kan användas för mappar som ägs av root.":"Kopierar med scp som användaren. Fungerar även för konton som bara får använda scp. Filerna behåller sina rättigheter härifrån, och mappen måste finnas."}
+function distSch(){const t=$("#dsch").value;$("#dtimeW").hidden=t==="off";$("#dday").hidden=t!=="weekly";$("#dtimeH").textContent=t==="hourly"?"Minuten används, till exempel 03:15 = varje timme kvart över.":""}
+function distOpen(c){distEdit=c;const ref=distRef,base=distBase(ref),ca=distIsCA(ref),pub=ref.startsWith("pub:");
+ $("#ddLead").textContent="Skickar filerna för "+(pub?(pitem(ref.slice(4))||{domains:[base]}).domains[0]:(item(ref.slice(5))||{cn:base}).cn)+" till en annan server över SSH.";
+ $("#dkey").innerHTML=DISTD.keys.map(k=>`<option value="${esc(k.id)}">${esc(k.name)} (${esc(k.type.replace("ssh-",""))})</option>`).join("")||'<option value="">Ingen nyckel. Skapa en först</option>';
+ const dn={fullchain:base+".fullchain.pem",cert:base+".pem",key:base+".key",chain:base+".chain.pem",p12:base+".p12"},on=c?Object.keys(c.files):(ca?["cert"]:["fullchain","key"]);
+ $("#dfiles").innerHTML=DFK.map(([k,l])=>`<label class="chk"><input type="checkbox" data-df="${k}"${on.includes(k)?" checked":""}><span>${l}</span></label><input id="dfn_${k}" value="${esc(c&&c.files[k]||dn[k])}" aria-label="${l}" autocomplete="off" spellcheck="false">`).join("");
+ $("#dn").value=c?c.name:"";$("#dhost").value=c?c.host:"";$("#dport").value=c?c.port:22;$("#duser").value=c?c.user:"";if(c)$("#dkey").value=c.key;
+ $("#ddir").value=c?c.dir:"";$("#dmc").value=c?c.modes.cert:"644";$("#dmk").value=c?c.modes.key:"600";$("#downer").value=c?c.owner:"";$("#dsudo").checked=!!(c&&c.sudo);$("#dpost").value=c?c.post:"";
+ const s=(c&&c.schedule)||{type:"off",time:"03:15",day:"mon"};$("#dsch").value=s.type;$("#dtime").value=s.time;$("#dday").value=s.day;
+ $("#donchW").hidden=!pub;$("#donch").checked=c?c.onChange:true;$("#donly").checked=c?c.onlyChanged:true;$("#den").checked=c?c.enabled:true;
+ distMeth(c?c.method:"ssh");distSch();$("#dtres").innerHTML="";$("#ddT").textContent=c?"Redigera distributionskanal":"Ny distributionskanal";$("#dDist").showModal();(c?$("#dsave"):$("#dhost")).focus()}
+$("#dmeth").addEventListener("click",e=>{const b=e.target.closest("[data-dm]");if(b)distMeth(b.dataset.dm)});
+$("#dsch").addEventListener("change",distSch);
+$("#dkeys").addEventListener("click",e=>{e.preventDefault();openKeys(true)});
+$("#dtest").addEventListener("click",()=>distTest(distForm(),$("#dtres")));
+$("#dsave").addEventListener("click",async()=>{const b=$("#dsave");b.disabled=true;
+ try{const r=await api("/api/dist/save",distForm());distEdit=r.channel;$("#dDist").close();toast("Kanalen till "+r.channel.host+" sparades.");await distLoad();
+  if(!r.channel.lastRun){const card=distEl()&&distEl().querySelector(`[data-ch="${r.channel.id}"]`);if(card)distTest({id:r.channel.id},card.querySelector(".dres"))}}
+ catch(e){if(!e.auth)toast(e.message,"bad")}b.disabled=false});
+async function openKeys(fromDist){if(!fromDist)Menu.close(false);if(!$("#dKeys").open)$("#dKeys").showModal();await keysLoad()}
+async function keysLoad(){let d;try{d=await api("/api/dist")}catch(e){if(!e.auth)toast(e.message,"bad");return}
+ DISTD.keys=d.keys;const miss=Object.entries(d.tools||{}).filter(([k,v])=>!v).map(([k])=>({ssh:"ssh",scp:"scp",keygen:"ssh-keygen",keyscan:"ssh-keyscan"}[k]));
+ $("#ktools").innerHTML=miss.length?`<div class="warnbox" style="margin:0 0 12px">${esc(miss.join(", "))} saknas på den här datorn. Installera paketet openssh-client.</div>`:"";
+ $("#klist").innerHTML=d.keys.map(k=>`<div class="keyc"><div class="kh"><b>${esc(k.name)}</b><button class="btn sm ghost danger" type="button" data-kdel="${esc(k.id)}">${ic("trash")}Ta bort</button></div><div class="kf">${esc(k.type)} ${esc(k.fp)} · <span>${k.source==="imported"?"inklistrad":"skapad här"}</span> ${fmt(k.created)}</div>
+  <div class="txtw" style="margin-top:8px"><button class="btn icon sm ghost" type="button" data-copy="${esc(k.pub)}" data-msg="Den publika nyckeln kopierades." aria-label="Kopiera den publika nyckeln" title="Kopiera">${ic("copy")}</button><pre class="ossl" style="max-height:none;padding-right:46px;white-space:pre-wrap;overflow-wrap:anywhere">${esc(k.pub)}</pre></div></div>`).join("")||'<p class="muted">Inga SSH-nycklar än.</p>';
+ $("#kchans").innerHTML=d.channels.map(c=>`<div class="r"><div><b>${esc(c.certName)}</b> → ${esc(c.name||c.host)}<div class="tg">${esc(c.target)} · ${esc(schText(c))}</div></div><span class="pill s-${!c.enabled?"d":!c.lastRun?"d":!c.lastOk?"r":c.changed?"w":"ok"}">${!c.enabled?"Avstängd":!c.lastRun?"Aldrig skickad":!c.lastOk?"Misslyckades":c.changed?"Ny version att skicka":"Uppdaterad"}</span></div>`).join("")||'<p class="muted">Inga kanaler än. Lägg till dem under fliken Distribution på ett certifikat.</p>';
+ if($("#dDist").open){const v=$("#dkey").value;$("#dkey").innerHTML=d.keys.map(k=>`<option value="${esc(k.id)}">${esc(k.name)} (${esc(k.type.replace("ssh-",""))})</option>`).join("");if(v)$("#dkey").value=v}}
+$("#klist").addEventListener("click",async e=>{const b=e.target.closest("[data-kdel]");if(!b)return;const k=DISTD.keys.find(x=>x.id===b.dataset.kdel);
+ if(!await ask({title:"Ta bort nyckeln "+k.name+"?",body:"Den privata nyckeln raderas här. Ta också bort raden i authorized_keys på målservrarna.",ok:"Ta bort",danger:true}))return;
+ try{await api("/api/dist/keydel",{id:k.id});toast("Nyckeln togs bort.");keysLoad()}catch(x){if(!x.auth)toast(x.message,"bad")}});
+$("#knew").addEventListener("click",async()=>{const b=$("#knew");b.disabled=true;
+ try{const r=await api("/api/dist/key",{name:$("#kname").value.trim(),private:$("#kpriv").value});$("#kname").value="";$("#kpriv").value="";toast("Nyckeln "+r.key.name+" skapades. Kopiera den publika nyckeln till målservern.");await keysLoad();if($("#dDist").open)$("#dkey").value=r.key.id;if(distEl())distLoad()}
+ catch(e){if(!e.auth)toast(e.message,"bad")}b.disabled=false});
 const askFor=(i,o)=>ask(Object.assign({},o,{typeName:isCA(i)?i.cn:null}));
 async function go(u,b,msg,after){try{const r=await api(u,b);if(after)after(r);await load();if(msg)toast(typeof msg==="function"?msg(r):msg);return r}catch(e){if(!e.auth)toast(e.message,"bad");return null}}
 function copy(t,msg){(navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(()=>toast(msg||"Kopierat."),()=>toast("Kunde inte kopiera. Markera texten och kopiera manuellt.","bad"))}
@@ -3068,8 +3757,8 @@ function renderFiles(it){const rows=it.map(i=>{const[s,c]=st(i);return`<tr class
  $("#files").innerHTML=`<thead><tr><th>Namn</th><th>Typ</th><th>Status</th>${FCOLS.map(c=>`<th style="text-align:center">${c}</th>`).join("")}</tr></thead><tbody>${rows||'<tr><td colspan="9" class="muted">Inga filer här än.</td></tr>'}</tbody>`}
 function renderLog(){const g=$("#logf").value,rows=(D.audit||[]).filter(e=>!g||LOGG[g].includes(e.action));
  $("#logn").textContent=rows.length+" "+(rows.length===1?"händelse":"händelser");
- $("#aud").innerHTML=`<thead><tr><th>Tid</th><th>Händelse</th><th>Namn</th><th>Av</th><th>Detaljer</th></tr></thead><tbody>${rows.map(e=>{const c=e.action==="revoke"||e.action==="login_failed"||e.action==="acme_failed"||e.action==="acme_revoked"||e.action==="service_test_failed"||e.action==="service_start_failed"?"s-r":e.action==="acme_due"||e.action==="perm_pending"?"s-w":e.action==="acme_deleted"||e.action==="acme_cancel"?"s-d":LOGG.del.includes(e.action)||e.action==="logout"?"s-d":LOGG.auth.includes(e.action)?"s-p":"s-ok";const det=[e.method&&ML[e.method],e.on!==undefined&&(e.on?"på":"av"),e.error,e.ip&&"från "+e.ip,e.reason&&(RS[e.reason]||e.reason),e.cascade&&"via överordnad CA",e.via,e.issuer&&"utfärdare: "+e.issuer,e.days&&e.days+" dagar",e.format&&"format: "+e.format,e.replaced&&"ersatte befintlig",e.cert&&(e.action==="service_stop"?e.cert:"cert "+e.cert),e.services&&e.services,e.key&&"key "+e.key,e.active&&e.active,e.attempted&&e.attempted].filter(Boolean).join(", ");
-  return`<tr><td class="when">${new Date(e.t).toLocaleString("sv-SE")}</td><td><span class="pill ${c}">${AL[e.action]||esc(e.action)}</span></td><td>${e.kind==="public"&&pitem(e.id)?`<button class="link" type="button" data-pgoto="${e.id}">${esc(e.cn)}</button>`:e.kind!=="public"&&e.id&&item(e.id)?`<button class="link" type="button" data-goto="${e.id}">${esc(e.cn)}</button>`:esc(e.cn||(e.action==="login_failed"?e.user:"")||"")}</td><td>${esc(e.by||"–")}</td><td class="muted">${esc(det)}</td></tr>`}).join("")||'<tr><td colspan="5" class="muted">Inga händelser än.</td></tr>'}</tbody>`}
+ $("#aud").innerHTML=`<thead><tr><th>Tid</th><th>Händelse</th><th>Namn</th><th>Av</th><th>Detaljer</th></tr></thead><tbody>${rows.map(e=>{const c=e.action==="revoke"||e.action==="login_failed"||e.action==="acme_failed"||e.action==="acme_revoked"||e.action==="service_test_failed"||e.action==="service_start_failed"||e.action==="dist_failed"?"s-r":e.action==="acme_due"||e.action==="perm_pending"?"s-w":e.action==="acme_deleted"||e.action==="acme_cancel"||e.action==="dist_deleted"||e.action==="sshkey_deleted"?"s-d":LOGG.del.includes(e.action)||e.action==="logout"?"s-d":LOGG.auth.includes(e.action)?"s-p":"s-ok";const det=[e.method&&ML[e.method],e.on!==undefined&&(e.on?"på":"av"),e.error,e.ip&&"från "+e.ip,e.reason&&(RS[e.reason]||DRS[e.reason]||e.reason),e.cascade&&"via överordnad CA",e.via,e.issuer&&"utfärdare: "+e.issuer,e.days&&e.days+" dagar",e.format&&"format: "+e.format,e.replaced&&"ersatte befintlig",e.cert&&(e.action==="service_stop"?e.cert:"cert "+e.cert),e.services&&e.services,e.key&&"key "+e.key,e.active&&e.active,e.attempted&&e.attempted,e.target,e.fp].filter(Boolean).map(x=>`<span>${esc(x)}</span>`).join(", ");
+  return`<tr><td class="when">${new Date(e.t).toLocaleString("sv-SE")}</td><td><span class="pill ${c}">${AL[e.action]||esc(e.action)}</span></td><td>${e.kind==="public"&&pitem(e.id)?`<button class="link" type="button" data-pgoto="${e.id}">${esc(e.cn)}</button>`:e.kind!=="public"&&e.id&&item(e.id)?`<button class="link" type="button" data-goto="${e.id}">${esc(e.cn)}</button>`:esc(e.cn||(e.action==="login_failed"?e.user:"")||"")}</td><td>${esc(e.by||"–")}</td><td class="muted">${det}</td></tr>`}).join("")||'<tr><td colspan="5" class="muted">Inga händelser än.</td></tr>'}</tbody>`}
 function tabs(it){const nf=it.reduce((a,i)=>a+i.files.length,0);
  const T={tree:["tree","Förtroendekedja",""],public:["globe","Publika certifikat",PUBD.items.length],files:["folder","Filer",nf],log:["log","Händelselogg",(D.audit||[]).length]};
  $$("#vtabs .tab").forEach(b=>{const t=T[b.dataset.v];b.innerHTML=ic(t[0])+t[1]+(t[2]!==""?`<span class="n">${t[2]}</span>`:"");b.setAttribute("aria-selected",view===b.dataset.v);b.tabIndex=view===b.dataset.v?0:-1});
@@ -3190,11 +3879,11 @@ function pacts(m){const S=[],busy=PBUSY.includes(m.state)||m.state==="awaiting_d
 function pdetail(){const el=$("#pdetail"),m=pitem(psel);
  if(!m){el.innerHTML=`<div class="dempty">${ic("globe","big")}<h3>Inget valt</h3><p>Välj ett publikt certifikat för detaljer, filer och åtgärder.</p></div>`;if(view==="public")closeSheet();return}
  if(!m.files.includes("cert.pem")&&pdtab==="txt")pdtab="info";const[s,c]=pst(m);
- const T=[["info","Översikt"],["act","Åtgärder"]];if(m.files.includes("cert.pem"))T.push(["txt","openssl"]);
+ const T=[["info","Översikt"],["act","Åtgärder"]];if(m.files.includes("cert.pem"))T.push(["dist","Distribution"],["txt","openssl"]);if(!m.files.includes("cert.pem")&&pdtab==="dist")pdtab="info";
  el.innerHTML=`<div class="dbar"><button class="btn ghost" type="button" id="uback">${ic("chevl")}<span>Tillbaka</span></button><span class="dbt cn">${esc(m.domains[0])}</span><button class="btn icon ghost" type="button" id="umore2" aria-haspopup="menu" aria-expanded="false" aria-label="Fler åtgärder">${ic("more")}</button></div>
  <div class="dhead">${pseal(m)}<div class="dtitle"><div class="kline">Publikt certifikat · ${esc(m.providerName)}</div><h2>${esc(m.domains[0])}</h2><div class="pills"><span class="pill s-${c}">${s}</span>${m.domains.length>1?`<span class="flag fe">+${m.domains.length-1} domäner</span>`:""}${m.test?'<span class="flag">Test</span>':""}${m.permPending?'<span class="flag fw">Rättigheter väntar</span>':""}${m.autoRenew&&!m.revoked?'<span class="flag fe">Förnyas automatiskt</span>':""}</div></div><button class="btn icon ghost dmore" type="button" id="umore" aria-haspopup="menu" aria-expanded="false" aria-label="Fler åtgärder">${ic("more")}</button></div>
  <div class="dtabs" role="tablist">${T.map(t=>`<button class="tab" type="button" role="tab" data-pdt="${t[0]}" aria-selected="${pdtab===t[0]}">${t[1]}</button>`).join("")}</div>
- <div class="dbody">${pdtab==="info"?pstatusBox(m)+pfacts(m):pdtab==="act"?pacts(m):`<div class="txtw"><button class="btn sm" type="button" id="ucptxt">${ic("copy")}Kopiera</button><pre class="ossl" id="utxt">Läser med openssl…</pre></div>`}</div>`;
+ <div class="dbody">${pdtab==="info"?pstatusBox(m)+pfacts(m):pdtab==="act"?pacts(m):pdtab==="dist"?distBox("pub:"+m.id):`<div class="txtw"><button class="btn sm" type="button" id="ucptxt">${ic("copy")}Kopiera</button><pre class="ossl" id="utxt">Läser med openssl…</pre></div>`}</div>`;
  const ring=el.querySelector(".ring");if(ring)requestAnimationFrame(()=>requestAnimationFrame(()=>{ring.style.strokeDashoffset=ring.dataset.off}));
  menuBtn($("#umore"),()=>pctxItems(m));menuBtn($("#umore2"),()=>pctxItems(m));$("#uback").onclick=()=>closeSheet();
  const B=(id,fn)=>{const e=$(id);if(e)e.onclick=fn};
@@ -3215,6 +3904,7 @@ function pdetail(){const el=$("#pdetail"),m=pitem(psel);
   const b=$("#uperm");b.disabled=true;try{const r=await sapi("/api/public/perm",body,"Att ändra ägare för filerna kräver root-behörighet.");await loadPub(true);if(r)toast("Rättigheterna för "+m.cn+" har tillämpats.")}catch(e){if(!e.auth)toast(e.message,"bad");await loadPub(true)}if($("#uperm"))$("#uperm").disabled=false});
  B("#uapply",async()=>{try{const r=await sapi("/api/public/applyperm",{id:m.id},"Att ändra ägare för filerna kräver root-behörighet.");await loadPub(true);if(r)toast("Rättigheterna för "+m.cn+" har tillämpats.")}catch(e){if(!e.auth)toast(e.message,"bad")}});
  B("#urev",()=>doPRevoke(m,$("#ursn").value));B("#udel",()=>doPDelete(m));
+ if(pdtab==="dist")distLoad();
  if(pdtab==="txt"){B("#ucptxt",()=>copy($("#utxt").textContent,"Utskriften kopierades."));
   api("/api/public/detail?id="+encodeURIComponent(m.id)).then(t=>{if(psel===m.id&&$("#utxt"))$("#utxt").textContent=t.text}).catch(e=>{if($("#utxt"))$("#utxt").textContent=e.message})}}
 async function pgo(a,body,msg){try{const r=await sapi("/api/public/"+a,body,"Att pausa tjänsterna under verifieringen kräver root-behörighet.");if(r===null)return null;await loadPub(true);if(msg)toast(msg);
@@ -3235,25 +3925,33 @@ function pctxItems(m){const busy=PBUSY.includes(m.state)||m.state==="awaiting_dn
 function pmark(id){const mm=pitem(id);if(mm&&psel!==id&&(mm.state==="awaiting_dns"||PBUSY.includes(mm.state)||mm.state==="failed"))pdtab="info";psel=id;$$("#publist .row").forEach(x=>{const on=x.dataset.pid===id;x.classList.toggle("sel",on);x.setAttribute("aria-selected",on)});pdetail()}
 function ppick(id){pmark(id);if(isPhone())openSheet();else if(innerWidth<1180)$("#pdetail").scrollIntoView({block:"start",behavior:"smooth"})}
 /* new public certificate dialog */
+const isIP=v=>/^\d{1,3}(\.\d{1,3}){3}$/.test(v)||(/^[0-9a-f:.]+$/i.test(v)&&v.includes(":"));
+const ipOk=()=>$("#pprov").value==="custom"||/short/i.test($("#pprof").value||"");
+function pipCheck(auto){const hasIP=pdoms.some(isIP),h=$("#pipH");h.classList.remove("bad");
+ if(!hasIP){h.hidden=true;return true}
+ if(auto&&!/short/i.test($("#pprof").value||"")){const o=[...$("#pprof").options].find(x=>/short/i.test(x.value));if(o){$("#pprof").value=o.value;h.hidden=false;h.textContent="Profilen "+o.value+" valdes eftersom certifikatet innehåller en IP-adress. Certifikatet gäller i ungefär 6 dagar och förnyas automatiskt.";return true}}
+ if(ipOk()){if(auto!==false&&h.hidden){h.hidden=false;h.textContent="Certifikat med IP-adress gäller i ungefär 6 dagar och förnyas automatiskt."}return true}
+ h.hidden=false;h.classList.add("bad");h.textContent=$("#pprofW").hidden?"Utfärdaren erbjuder ingen profil för IP-adresser. Ta bort IP-adressen eller välj en annan utfärdare.":"IP-adresser kräver profilen shortlived. Välj den under Profil.";return false}
 function ptags(){$("#pdoms").querySelectorAll(".tag").forEach(t=>t.remove());pdoms.forEach((s,n)=>{const t=document.createElement("span");t.className="tag";
- t.innerHTML=`<em>${s.startsWith("*.")?"wildcard":"DNS"}</em>${esc(s)}<button type="button" aria-label="Ta bort ${esc(s)}">${ic("x")}</button>`;t.querySelector("button").onclick=()=>{pdoms.splice(n,1);ptags();pmethUpd();$("#pdomin").focus()};$("#pdoms").insertBefore(t,$("#pdomin"))})}
-function paddDom(){$("#pdomin").value.split(/[\s,;]+/).map(v=>v.trim().toLowerCase().replace(/\.$/,"")).filter(Boolean).forEach(v=>{if(!pdoms.includes(v))pdoms.push(v)});$("#pdomin").value="";ptags();pmethUpd()}
+ t.innerHTML=`<em>${s.startsWith("*.")?"wildcard":isIP(s)?"IP":"DNS"}</em>${esc(s)}<button type="button" aria-label="Ta bort ${esc(s)}">${ic("x")}</button>`;t.querySelector("button").onclick=()=>{pdoms.splice(n,1);ptags();pmethUpd();$("#pdomin").focus()};$("#pdoms").insertBefore(t,$("#pdomin"))})}
+function paddDom(){$("#pdomin").value.split(/[\s,;]+/).map(v=>v.trim().toLowerCase().replace(/\.$/,"")).filter(Boolean).map(v=>v.replace(/^\[(.*)\]$/,"$1")).forEach(v=>{if(!pdoms.includes(v))pdoms.push(v)});$("#pdomin").value="";ptags();pmethUpd();pipCheck(true)}
 function setPMeth(k){pmeth=k;$$("#pmeth .kc").forEach(b=>b.setAttribute("aria-pressed",b.dataset.m===k));$("#pwebW").hidden=k!=="http-webroot";$("#pportH").hidden=k!=="http-builtin";$("#pstopW").hidden=k!=="http-builtin";
  const man=k==="dns-manual";$("#pauto").disabled=man;if(man)$("#pauto").checked=false;else if(!pautoTouched)$("#pauto").checked=PUBD.autoRenew;
  $("#pautoH").textContent=man?"Manuell DNS-verifiering kan inte förnyas automatiskt. Du får en markering när det är dags.":"Förnyas när utfärdaren föreslår det, annars när en tredjedel av giltighetstiden återstår."}
 function httpLabels(){const p=PUBD.httpPort||80;ML["http-builtin"]="HTTP på port "+p;MDESC["http-builtin"]="Hanteraren svarar själv på port "+p+" under verifieringen.";
  const b=$('#pmeth .kc[data-m="http-builtin"]');if(b){b.querySelector("b").textContent=ML["http-builtin"];b.querySelector(".d").textContent=MDESC["http-builtin"]}}
 function pdefMeth(){return PUBD.cloudflare?"dns-cloudflare":PUBD.loopia?"dns-loopia":"dns-manual"}
-function pmethUpd(){const wild=pdoms.some(d=>d.startsWith("*."));
- $$("#pmeth .kc").forEach(b=>{const m=b.dataset.m,off=(m==="dns-cloudflare"&&!PUBD.cloudflare)||(m==="dns-loopia"&&!PUBD.loopia)||(wild&&m.startsWith("http"));b.disabled=off;
-  b.title=m==="dns-cloudflare"&&!PUBD.cloudflare?"Sätt CLOUDFLARE_API_TOKEN överst i filen":m==="dns-loopia"&&!PUBD.loopia?"Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":wild&&m.startsWith("http")?"Wildcard kräver DNS-verifiering":""});
- if(wild&&pmeth.startsWith("http"))setPMeth(pdefMeth())}
+function pmethUpd(){const wild=pdoms.some(d=>d.startsWith("*.")),ip=pdoms.some(isIP);
+ $$("#pmeth .kc").forEach(b=>{const m=b.dataset.m,off=(m==="dns-cloudflare"&&!PUBD.cloudflare)||(m==="dns-loopia"&&!PUBD.loopia)||(wild&&m.startsWith("http"))||(ip&&m.startsWith("dns"));b.disabled=off;
+  b.title=m==="dns-cloudflare"&&!PUBD.cloudflare?"Sätt CLOUDFLARE_API_TOKEN överst i filen":m==="dns-loopia"&&!PUBD.loopia?"Sätt LOOPIA_API_USER och LOOPIA_API_PASSWORD överst i filen":wild&&m.startsWith("http")?"Wildcard kräver DNS-verifiering":ip&&m.startsWith("dns")?"IP-adresser kräver HTTP-verifiering":""});
+ if(wild&&pmeth.startsWith("http"))setPMeth(pdefMeth());else if(ip&&pmeth.startsWith("dns"))setPMeth("http-builtin")}
 async function pprovChange(){const id=$("#pprov").value;$("#pprovh").textContent="Hämtar uppgifter från utfärdaren…";$("#pprofW").hidden=true;$("#pprof").innerHTML='<option value="">Standard</option>';$("#pagreeW").hidden=false;$("#ptos").removeAttribute("href");
  try{const r=await api("/api/public/provider?id="+encodeURIComponent(id));if($("#pprov").value!==id)return;
   $("#pagreeW").hidden=!!r.account;if(r.tos)$("#ptos").href=r.tos;const pr=Object.entries(r.profiles||{});
   if(pr.length){$("#pprofW").hidden=false;$("#pprof").innerHTML='<option value="">Standard</option>'+pr.map(([k,v])=>`<option value="${esc(k)}">${esc(k)}: ${esc(String(v).slice(0,70))}</option>`).join("")}
-  $("#pprovh").textContent=r.account?"Det finns redan ett ACME-konto hos utfärdaren.":"Ett ACME-konto skapas vid första beställningen."}
+  $("#pprovh").textContent=r.account?"Det finns redan ett ACME-konto hos utfärdaren.":"Ett ACME-konto skapas vid första beställningen.";pipCheck(true)}
  catch(e){if(!e.auth)$("#pprovh").textContent=e.message}}
+document.addEventListener("change",e=>{if(e.target&&(e.target.id==="pprof"))pipCheck(false)});
 function openPub(){const ps=PUBD.providers||[];
  $("#pprov").innerHTML=ps.map(p=>{const off=!p.available||(p.eab&&!p.eabOk);return`<option value="${p.id}"${off?" disabled":""}>${esc(p.name)}${p.eab&&!p.eabOk?" (kräver EAB-nycklar)":!p.available?" (inte inställd)":""}</option>`}).join("");
  const def=ps.find(p=>p.id===PUBD.default&&p.available&&(!p.eab||p.eabOk))||ps.find(p=>p.available&&(!p.eab||p.eabOk));if(def)$("#pprov").value=def.id;
@@ -3264,7 +3962,7 @@ function openPub(){const ps=PUBD.providers||[];
  pmethUpd();setPMeth(pdefMeth());$("#dPub").showModal();$("#pdomin").focus();pprovChange()}
 function stopBoxes(px,sel){return (PUBD.services||[]).map(v=>`<label class="chk"><input type="checkbox" data-stop="${v.id}" id="${px}_${v.id}"${sel.includes(v.id)?" checked":""}><span>${esc(v.name)}</span></label>`).join("")||'<span class="muted">Inga tjänster är inställda i SERVICES.</span>'}
 const stopSel=sel=>$$(sel+" [data-stop]").filter(x=>x.checked).map(x=>x.dataset.stop);
-async function pubNow(){paddDom();const b=$("#pgo");$("#perr").textContent="";
+async function pubNow(){if(!pipCheck(true)){toast($("#pipH").textContent,"bad");return}paddDom();const b=$("#pgo");$("#perr").textContent="";
  if(!pdoms.length){$("#perr").textContent="Ange minst ett domännamn.";return}
  if(!$("#pagreeW").hidden&&!$("#pagree").checked){$("#perr").textContent="Godkänn utfärdarens villkor för att skapa ett ACME-konto.";return}
  b.disabled=true;b.textContent="Beställer…";
@@ -3308,10 +4006,10 @@ function acts(i){const live=!i.deleted,ca=isCA(i),S=[];
 function detail(){const el=$("#detail"),i=item(sel);
  if(!i){lastSeal=null;if(view!=="public")closeSheet();el.innerHTML=`<div class="dempty">${ic("shield","big")}<h3>Inget valt</h3><p>Välj ett certifikat i kedjan för detaljer, filer och åtgärder. Högerklicka på en rad för snabbmenyn.</p></div>`;return}
  const live=!i.deleted;if(!live&&dtab==="txt")dtab="info";const[s,c]=st(i),is=item(i.issuer);
- const T=[["info","Översikt"],["act","Åtgärder"]];if(live)T.push(["txt","openssl"]);
+ const T=[["info","Översikt"],["act","Åtgärder"]];const dok=live&&i.kind!=="csr"&&(i.files||[]).includes("cert.pem");if(dok)T.push(["dist","Distribution"]);if(live)T.push(["txt","openssl"]);if(!dok&&dtab==="dist")dtab="info";
  el.innerHTML=`<div class="dbar"><button class="btn ghost" type="button" id="dback">${ic("chevl")}<span>Tillbaka</span></button><span class="dbt cn">${esc(i.cn)}</span><button class="btn icon ghost" type="button" id="dmore2" aria-haspopup="menu" aria-expanded="false" aria-label="Fler åtgärder">${ic("more")}</button></div><div class="dhead">${seal(i)}<div class="dtitle"><div class="kline">${esc(KIND[i.kind])}${i.imported?" · importerad":""}</div><h2>${esc(i.cn)}</h2><div class="pills"><span class="pill s-${c}">${s}</span>${i.ipsec&&i.kind!=="csr"?'<span class="flag">IPsec</span>':""}${i.emailInherited?'<span class="flag fe">E-post ärvd</span>':""}</div></div><button class="btn icon ghost dmore" type="button" id="dmore" aria-haspopup="menu" aria-expanded="false" aria-label="Fler åtgärder">${ic("more")}</button></div>
  <div class="dtabs" role="tablist">${T.map(t=>`<button class="tab" type="button" role="tab" data-dt="${t[0]}" aria-selected="${dtab===t[0]}">${t[1]}</button>`).join("")}</div>
- <div class="dbody">${dtab==="info"?info(i,is):dtab==="act"?acts(i):`<div class="txtw"><button class="btn sm" type="button" id="cptxt">${ic("copy")}Kopiera</button><pre class="ossl" id="txt">Läser med openssl…</pre></div>`}</div>`;
+ <div class="dbody">${dtab==="info"?info(i,is):dtab==="act"?acts(i):dtab==="dist"?distBox("priv:"+i.id):`<div class="txtw"><button class="btn sm" type="button" id="cptxt">${ic("copy")}Kopiera</button><pre class="ossl" id="txt">Läser med openssl…</pre></div>`}</div>`;
  const ring=el.querySelector(".ring");if(ring)requestAnimationFrame(()=>requestAnimationFrame(()=>{ring.style.strokeDashoffset=ring.dataset.off}));
  menuBtn($("#dmore"),()=>ctxItems(i));menuBtn($("#dmore2"),()=>ctxItems(i));$("#dback").onclick=()=>closeSheet();
  const B=(id,fn)=>{const e=$(id);if(e)e.onclick=fn};
@@ -3328,6 +4026,7 @@ function detail(){const el=$("#detail"),i=item(sel);
  B("#sgn",()=>{if(!$("#sis").value){toast("Det finns ingen aktiv CA att signera med.","bad");return}
   go("/api/sign",{id:i.id,issuer:$("#sis").value,ctype:$("#sct").value,days:+$("#sdy").value,p12pw:$("#spw")?$("#spw").value:"",p12legacy:$("#sleg")?$("#sleg").value==="1":false,ipsec:$("#sip").checked,inheritEmail:$("#sem").checked},
    "CSR:n signerades och flyttades in i trädet.",()=>{const ca=item($("#sis").value);if(ca)trs=rootOf(ca);dtab="info"})});
+ if(dtab==="dist")distLoad();
  if(dtab==="txt"){B("#cptxt",()=>copy($("#txt").textContent,"Utskriften kopierades."));
   if(txt[i.id])$("#txt").textContent=txt[i.id];
   else api("/api/detail?id="+encodeURIComponent(i.id)).then(t=>{txt[i.id]=t.text;if(sel===i.id&&$("#txt"))$("#txt").textContent=t.text}).catch(e=>{if($("#txt"))$("#txt").textContent=e.message})}}
@@ -3413,7 +4112,7 @@ async function clearCsr(){const n=D.items.filter(i=>i.kind==="csr").length;if(!n
 /* ---------- command palette ---------- */
 const pal={items:[],act:0};
 function palItems(){const A=[["Nytt certifikat","plus",()=>openForm(),"N"],["Nytt träd (rot-CA)","shield",()=>openForm("root")],["Ny CSR","pen",()=>openCsr("new")],["Importera certifikat","upload",openImp],["Importera CSR","upload",()=>openCsr("imp")],["Matcha ihop träd","link",linkAll],
- ["Nytt publikt certifikat","globe",openPub],["Visa förtroendekedja","tree",()=>setView("tree")],["Visa publika certifikat","globe",()=>setView("public")],["Visa filer","folder",()=>setView("files")],["Visa händelselogg","log",()=>setView("log")],["Ladda ner händelselogg","download",dlLog],["Tjänster: läs om eller starta om","refresh",openSvc],["Rensa alla väntande CSR","trash",clearCsr],
+ ["Nytt publikt certifikat","globe",openPub],["Visa förtroendekedja","tree",()=>setView("tree")],["Visa publika certifikat","globe",()=>setView("public")],["Visa filer","folder",()=>setView("files")],["Visa händelselogg","log",()=>setView("log")],["Ladda ner händelselogg","download",dlLog],["Tjänster: läs om eller starta om","refresh",openSvc],["SSH-nycklar och distribution","upload",()=>openKeys()],["Rensa alla väntande CSR","trash",clearCsr],
  ["Ljust tema","sun",()=>setTheme("light")],["Mörkt tema","moon",()=>setTheme("dark")],["Följ systemets tema","monitor",()=>setTheme("system")]].concat([["English","globe",()=>setLang("en",true)],["Svenska","globe",()=>setLang("sv",true)]]).concat(CFG.auth?[["Logga ut","logout",logout]]:[]).map(a=>({g:"Kommandon",label:a[0],icon:a[1],run:a[2],hint:a[3]}));
  const C=D.items.slice().sort((a,b)=>(!!a.deleted)-(!!b.deleted)||a.cn.localeCompare(b.cn,"sv")).map(i=>({g:"Certifikat",label:i.cn,icon:"shield",sub:KIND[i.kind]+" · "+st(i)[0],key:[i.sans.join(" "),i.serial,i.id].join(" "),run:()=>select(i.id)}))
   .concat(PUBD.items.map(m=>({g:"Certifikat",label:m.cn,icon:"globe",sub:"Publikt · "+pst(m)[0],key:[m.domains.join(" "),m.serial||"",m.providerName].join(" "),run:()=>{psel=m.id;setView("public");renderPub();openSheet()}})));
@@ -3434,7 +4133,7 @@ $("#dllogb").innerHTML=ic("download")+"Ladda ner logg";
 $$(".xbtn").forEach(b=>b.innerHTML=ic("x"));$$(".dz").forEach(z=>z.outerHTML=ic("file"));
 themeIcon();
 const newItems=()=>[{label:"Nytt certifikat",icon:"plus",hint:isPhone()||view==="public"?"":"N",run:()=>openForm()},{label:"Nytt träd (rot-CA)",icon:"shield",run:()=>openForm("root")},{label:"Nytt publikt certifikat",icon:"globe",hint:view==="public"&&!isPhone()?"N":"",run:openPub},{label:"Ny CSR",icon:"pen",run:()=>openCsr("new")},"-",{label:"Importera certifikat",icon:"upload",run:openImp},{label:"Importera CSR",icon:"upload",run:()=>openCsr("imp")}];
-const moreItems=()=>{const t=theme();return[{label:"Filer",icon:"folder",run:()=>setView("files")},{label:"Sök och kommandon",icon:"search",run:openPal},{label:"Matcha ihop träd",icon:"link",run:linkAll},{label:"Ladda ner händelselogg",icon:"download",run:dlLog},{label:"Tjänster",icon:"refresh",run:openSvc},{label:"Rensa alla väntande CSR",icon:"trash",danger:true,disabled:!D.items.some(i=>i.kind==="csr"),run:clearCsr},
+const moreItems=()=>{const t=theme();return[{label:"Filer",icon:"folder",run:()=>setView("files")},{label:"Sök och kommandon",icon:"search",run:openPal},{label:"Matcha ihop träd",icon:"link",run:linkAll},{label:"Ladda ner händelselogg",icon:"download",run:dlLog},{label:"Tjänster",icon:"refresh",run:openSvc},{label:"SSH-nycklar och distribution",icon:"upload",run:()=>openKeys()},{label:"Rensa alla väntande CSR",icon:"trash",danger:true,disabled:!D.items.some(i=>i.kind==="csr"),run:clearCsr},
  "-",{head:"Tema"},{label:"Ljust",checked:t==="light",run:()=>setTheme("light")},{label:"Mörkt",checked:t==="dark",run:()=>setTheme("dark")},{label:"Följ systemet",checked:t==="system",run:()=>setTheme("system")},
  "-",{head:"Språk"},{label:"English",checked:LANG==="en",run:()=>setLang("en",true)},{label:"Svenska",checked:LANG==="sv",run:()=>setLang("sv",true)}].concat(CFG.auth?["-",{head:"Inloggad som "+(CFG.user||"")},{label:"Logga ut",icon:"logout",run:logout}]:[])};
 menuBtn($("#mNew"),newItems);menuBtn($("#bNew"),newItems);menuBtn($("#bMore"),moreItems);
@@ -3447,7 +4146,7 @@ $("#tree").addEventListener("touchstart",e=>{const r=e.target.closest(".row");lp
 $("#tree").addEventListener("touchmove",e=>{if(lpXY&&Math.hypot(e.touches[0].clientX-lpXY[0],e.touches[0].clientY-lpXY[1])>10)clearTimeout(lpT)},{passive:true});
 $("#tree").addEventListener("touchend",e=>{clearTimeout(lpT);if(lpFired){e.preventDefault();lpFired=false}});
 $("#tree").addEventListener("touchcancel",()=>clearTimeout(lpT));
-menuBtn($("#mTools"),()=>[{label:"Tjänster",icon:"refresh",run:openSvc},"-",{label:"Matcha ihop träd",icon:"link",run:linkAll},{label:"Ladda ner händelselogg",icon:"download",run:dlLog},{label:"Sök och kommandon",icon:"search",hint:kbdK,run:openPal},"-",{label:"Rensa alla väntande CSR",icon:"trash",danger:true,disabled:!D.items.some(i=>i.kind==="csr"),run:clearCsr}]);
+menuBtn($("#mTools"),()=>[{label:"Tjänster",icon:"refresh",run:openSvc},{label:"SSH-nycklar och distribution",icon:"upload",run:()=>openKeys()},"-",{label:"Matcha ihop träd",icon:"link",run:linkAll},{label:"Ladda ner händelselogg",icon:"download",run:dlLog},{label:"Sök och kommandon",icon:"search",hint:kbdK,run:openPal},"-",{label:"Rensa alla väntande CSR",icon:"trash",danger:true,disabled:!D.items.some(i=>i.kind==="csr"),run:clearCsr}]);
 menuBtn($("#mTheme"),()=>{const t=theme();return[{head:"Tema"},{label:"Ljust",checked:t==="light",run:()=>setTheme("light")},{label:"Mörkt",checked:t==="dark",run:()=>setTheme("dark")},{label:"Följ systemet",checked:t==="system",run:()=>setTheme("system")}]});
 $("#cmdk").onclick=openPal;
 $("#seg").innerHTML=["root","sub","server","client"].map(k=>`<button type="button" class="kc k-${k}" data-k="${k}" aria-pressed="false"><span class="g k-${k}"></span><b>${KIND[k]}</b><span class="d">${KDESC[k]}</span></button>`).join("");
@@ -3556,6 +4255,8 @@ if __name__ == "__main__":
     pub_recover()
     for _pid in os.listdir(PUB): pub_perms_bg(os.path.join(PUB, _pid))
     threading.Thread(target=renew_loop, daemon=True).start()
+    _dist_init()
+    threading.Thread(target=dist_loop, daemon=True).start()
     shown = f"[{LISTEN_HOST}]" if ":" in LISTEN_HOST else LISTEN_HOST
     print(f"CA manager running on http://{shown}:{LISTEN_PORT}  (data in {BASE}, Ctrl+C to quit)")
     print(f"Sign-in: {'on, user ' + ADMIN_USER if ADMIN_PASSWORD else 'off (access from this computer only)'}")
